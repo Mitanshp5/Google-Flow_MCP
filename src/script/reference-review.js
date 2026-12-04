@@ -9,6 +9,7 @@ import { FlowError } from '../utils/errors.js';
 import { getRuntimeRoot, atomicWriteJson, readVersionedJson, acquireLock } from '../storage/runtime-store.js';
 import { getStory, getScriptDir, getScriptLockFile, computeCanonicalDigest, assertDirContained, assertFileContained, SAFE_SCRIPT_ID_RE } from './store.js';
 import { buildStoryDag } from './dag.js';
+import { withoutShotClaims } from './claims.js';
 import { getCandidate } from './candidate-store.js';
 import { probeImage } from '../media/candidate-images.js';
 import { sha256Hex } from '../assets/catalog.js';
@@ -162,7 +163,8 @@ export function findAuthoredNode(snapshot, nodeId) {
 export function computeSemanticNodeDigest(snapshot, nodeId) {
   const node = findAuthoredNode(snapshot, nodeId);
   if (!node || typeof node !== 'object' || Array.isArray(node)) return null;
-  const { name: _n, title: _t, notes: _no, ...semantic } = node;
+  const visualNode = nodeId.startsWith('shot:') ? withoutShotClaims(node) : node;
+  const { name: _n, title: _t, notes: _no, ...semantic } = visualNode;
   void _n; void _t; void _no;
   try {
     return computeCanonicalDigest(semantic);

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Start the Google Flow Browser MCP server.
+  Start the Google Flow MCP server.
 
 .DESCRIPTION
   Checks that Node.js is available and that Chrome's CDP debug port is
@@ -65,7 +65,7 @@ try {
     Write-Warn 'Run scripts\start-browser.ps1 first, or the MCP server will try to launch Chrome automatically.'
 }
 
-Write-Log 'Starting Google Flow Browser MCP server...'
+Write-Log 'Starting Google Flow MCP server...'
 if ($DryRun) {
     Write-Log "--dry-run: would run node `"$ServerEntry`" cdpPort=$CdpPort (nothing started)."
     exit 0

@@ -65,7 +65,7 @@ describe('w00 import lifecycle uses actual exports', () => {
       'flow_queue_reset', 'flow_queue_status', 'flow_rename_character', 'flow_rename_image', 'flow_screenshot',
       'flow_script_create', 'flow_script_review', 'flow_script_status',
       'flow_script_run', 'flow_script_resume', 'flow_script_update', 'flow_status',
-      'flow_use_tool',
+      'flow_use_tool', 'flow_review_video', 'flow_take',
     ].sort());
     expect(typeof handleToolCall).toBe('function');
   });
@@ -278,6 +278,8 @@ function zodShape(schema) {
 }
 
 const SCHEMA_FOR_TOOL = {
+  flow_review_video: 'flow_review_video',
+  flow_take: 'flow_take',
   flow_connect: 'flow_connect',
   flow_open: 'flow_open',
   flow_discover_ui: 'flow_discover_ui',

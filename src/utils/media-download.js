@@ -3,6 +3,7 @@ import path from 'path';
 import { inflateRawSync } from 'zlib';
 import { randomUUID } from 'crypto';
 import { detectMediaSignature, verifyDownloadedBytes } from '../assets/catalog.js';
+import { FlowError } from './errors.js';
 
 // CDP clients can overwrite Chrome's process-wide download directory. Own
 // one bounded transfer directory and bind its bytes to Chrome's exact GUID
@@ -138,7 +139,7 @@ export async function recoverDownloadBytes(page, download) {
   return Buffer.from(encoded, 'base64');
 }
 
-export async function saveMediaDownload(download, outDirFn, { page } = {}) {
+export async function saveMediaDownload(download, outDirFn, { page, expectedKind = null, expectedHash = null } = {}) {
   const temporary = path.join(outDirFn('other'), `${randomUUID()}.download`);
   fs.mkdirSync(path.dirname(temporary), { recursive: true });
   try {
@@ -153,11 +154,17 @@ export async function saveMediaDownload(download, outDirFn, { page } = {}) {
       transport = 'browser-fetch-recovery';
     }
     const entries = unpackMedia(bytes, download.suggestedFilename());
+    if (expectedKind && (entries.length !== 1 || entries[0].kind !== expectedKind)) {
+      throw new Error(`Download did not contain exactly one ${expectedKind} for the selected asset.`);
+    }
+    if (expectedHash && verifyDownloadedBytes({ bytes: entries[0].bytes, expectedKind }).hash !== expectedHash) {
+      throw new FlowError('MEDIA_HASH_MISMATCH', 'The downloaded bytes do not match the previously verified take.');
+    }
     const files = entries.map(entry => {
       const name = path.basename(entry.name.replaceAll('\\', '/')).replace(/\.[^.]+$/, '').replace(/[^\p{L}\p{N}._-]/gu, '-').slice(0, 90) || 'media';
       const savePath = path.join(outDirFn(entry.kind), `${Date.now()}_${randomUUID().slice(0, 8)}_${name}.${entry.ext}`);
       fs.mkdirSync(path.dirname(savePath), { recursive: true });
-      fs.writeFileSync(savePath, entry.bytes, { flag: 'wx' });
+      fs.writeFileSync(savePath, entry.bytes, { flag: 'wx', flush: Boolean(expectedKind) });
       const check = verifyDownloadedBytes({ bytes: fs.readFileSync(savePath), expectedKind: entry.kind });
       if (!check.ok) throw new Error(`Saved media failed verification: ${check.reason}`);
       return { path: savePath, kind: entry.kind, detectedFrom: 'bytes', verification: { verified: true, ...check, path: savePath } };

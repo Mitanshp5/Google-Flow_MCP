@@ -16,6 +16,7 @@ import {
 } from './store.js';
 import { buildStoryDag, extractSceneChains } from './dag.js';
 import { evaluateStoryBudget } from './budget.js';
+import { summarizeClaimProvenance } from './claims.js';
 import { getReservedProjectCredits } from '../utils/project-credit-budget.js';
 import {
   getRuntimeRoot,
@@ -45,7 +46,14 @@ function computeNextActions(story, dag, budget = null) {
   const actions = [];
   const nodeStates = story.nodeStates || {};
 
-  if (budget?.requiresBudgetApproval) {
+  if (budget?.requiresRateEstimate) {
+    actions.push({
+      action: 'resolve_video_rates',
+      priority: 'high',
+      shotIds: budget.unknownRateShotIds,
+      title: budget.question,
+    });
+  } else if (budget?.requiresBudgetApproval) {
     actions.push({
       action: 'confirm_story_budget',
       priority: 'critical',
@@ -101,7 +109,7 @@ function computeNextActions(story, dag, budget = null) {
 
   // 3. Shots ready for generation
   for (const [nodeId, node] of dag.nodes) {
-    if (node.type === 'shot') {
+    if (node.type === 'shot' && (node.data?.sourceKind ?? 'generated_video') === 'generated_video') {
       const state = nodeStates[nodeId];
       const deps = dag.getDependencies(nodeId);
       const unapprovedDeps = deps.filter((d) => {
@@ -134,6 +142,7 @@ export function createStory(input, { root = getRuntimeRoot() } = {}) {
   const dag = buildStoryDag(saved);
   const budget = evaluateStoryBudget(saved, { spentCredits: safeReadSpentCredits(saved) });
   const nextActions = computeNextActions(saved, dag, budget);
+  const provenance = summarizeClaimProvenance(saved);
 
   return {
     storyId: saved.storyId,
@@ -151,6 +160,7 @@ export function createStory(input, { root = getRuntimeRoot() } = {}) {
     estimatedRequiredCredits: budget.estimatedRequiredCredits,
     budgetQuestion: budget.question,
     governance: saved.governance,
+    ...(provenance ? { provenance } : {}),
     nextActions,
     nodeStates: saved.nodeStates,
     canSpend: false,
@@ -173,6 +183,7 @@ export function updateStory({ storyId, expectedRevision, patch = {}, allocatedBu
   const dag = buildStoryDag(story);
   const budget = evaluateStoryBudget(story, { spentCredits: safeReadSpentCredits(story) });
   const nextActions = computeNextActions(story, dag, budget);
+  const provenance = summarizeClaimProvenance(story);
 
   return {
     storyId: story.storyId,
@@ -182,6 +193,7 @@ export function updateStory({ storyId, expectedRevision, patch = {}, allocatedBu
     story,
     script: story,
     invalidations,
+    ...(provenance ? { provenance } : {}),
     budget,
     allocatedBudget: budget.allocatedCredits,
     estimatedRequiredCredits: budget.estimatedRequiredCredits,
@@ -249,11 +261,13 @@ export function getStoryStatus({ storyId, accountKey = null, projectId = null },
     shotsSummary.push({
       shotId: shot.id,
       sceneId: shot.sceneId,
+      sourceKind: shot.sourceKind ?? 'generated_video',
+      ...(shot.claimUses ? { claimIds: shot.claimIds } : {}),
       chainType: shot.chainType || 'ROOT',
       parentShotId: shot.parentShotId || null,
       verifiedContinuity: shot.continuity?.verifiedContinuity ?? null,
       status: nodeStates[nodeId]?.status || 'draft',
-      readyForGeneration: blocking.length === 0,
+      readyForGeneration: (shot.sourceKind ?? 'generated_video') === 'generated_video' && blocking.length === 0,
       blockingPrerequisites: blocking,
     });
   }
@@ -261,6 +275,7 @@ export function getStoryStatus({ storyId, accountKey = null, projectId = null },
   const sceneChains = extractSceneChains(story);
   const budget = evaluateStoryBudget(story, { spentCredits: safeReadSpentCredits(story) });
   const nextActions = computeNextActions(story, dag, budget);
+  const provenance = summarizeClaimProvenance(story);
 
   return {
     storyId: story.storyId,
@@ -276,6 +291,7 @@ export function getStoryStatus({ storyId, accountKey = null, projectId = null },
     estimatedRequiredCredits: budget.estimatedRequiredCredits,
     budgetQuestion: budget.question,
     governance: story.governance,
+    ...(provenance ? { provenance } : {}),
     nodeSummary: summary,
     shotsSummary,
     sceneChains,
@@ -426,6 +442,7 @@ export function reviewStoryNode(
       bible: currentSnapshot.bible,
       scenes: currentSnapshot.scenes,
       shots: currentSnapshot.shots,
+      ...(currentSnapshot.claims !== undefined ? { claims: currentSnapshot.claims } : {}),
       timeline: currentSnapshot.timeline,
       nodeStates: nextNodeStates,
     };

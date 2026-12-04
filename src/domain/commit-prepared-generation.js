@@ -19,6 +19,8 @@ import {
 import { projectCreditCap, getReservedProjectCredits, reserveProjectCredits } from '../utils/project-credit-budget.js';
 import { getStory, findStoryForProject } from '../script/store.js';
 import { assertStoryVideoSpendAllowed } from '../script/budget.js';
+import { assertTakeScope, recordTakeConfirmation, resolveTakeBinding } from '../script/take-store.js';
+import { readTakeComposerDigest } from '../browser/take-composer.js';
 import { extractProjectId } from '../navigation/project-navigator.js';
 import { waitForCharacterPortrait } from '../browser/character-form.js';
 import { normalizePromptText, readEditorText } from '../utils/prompt.js';
@@ -186,6 +188,10 @@ export async function commitPreparedGeneration(args = {}) {
     || state.references?.verified === false || state.ingredients_failed?.length) {
     throw new FlowError(ErrorCodes.MANUAL_VERIFICATION_REQUIRED, `Job ${rawId} references or frame slots unverified; refusing paid click`);
   }
+  const takeBinding = state.take && resolveTakeBinding(state.take, { current: true });
+  if (takeBinding && [args.scriptId, args.storyId].some(id => id && id !== takeBinding.scriptId)) {
+    throw new FlowError(ErrorCodes.INVALID_PARAMS, 'Confirmation must use the story already bound to the tracked shot.');
+  }
 
   const jobType = state.type === 'image' ? 'image_confirm' : state.type === 'video' ? 'video_confirm' : 'character_confirm';
   const job = jobQueue.createJob(jobType, {
@@ -289,11 +295,16 @@ export async function commitPreparedGeneration(args = {}) {
           account: boundStory.binding?.accountKey || observedAccount,
           projectId: projectId || boundStory.binding?.projectId,
         });
-        const storyBudget = assertStoryVideoSpendAllowed(boundStory, {
-          spentCredits,
-          plannedSpendCredits: quote.total,
-        });
-        effectiveProjectCap = storyBudget.allocatedCredits;
+        try {
+          const storyBudget = assertStoryVideoSpendAllowed(boundStory, {
+            spentCredits,
+            plannedSpendCredits: quote.total,
+          });
+          effectiveProjectCap = storyBudget.allocatedCredits;
+        } catch (error) {
+          if (error.details?.requiresRateEstimate) error.details = { ...error.details, quote, model: state.model_used };
+          throw error;
+        }
       }
       const maxAllowedCredits = args.max_credits === undefined ? effectiveProjectCap : Number(args.max_credits);
       if (quote.total > maxAllowedCredits) {
@@ -327,18 +338,40 @@ export async function commitPreparedGeneration(args = {}) {
     }
 
     await takeScreenshot(page, 'confirm-before-click');
-    const currentAccount = extractObservedAccount(await page.content().catch(() => '')) || observedAccount;
+    const confirmedAccount = extractObservedAccount(await page.content().catch(() => ''));
+    if (takeBinding) {
+      assertTakeScope(takeBinding, page.url(), confirmedAccount);
+      const currentDigest = await readTakeComposerDigest(page, state.settings_verification?.actual);
+      if (!currentDigest || currentDigest !== state.takeComposerDigest) {
+        throw new FlowError(ErrorCodes.MANUAL_VERIFICATION_REQUIRED, 'The visible composer no longer matches the prepared shot. Prepare the intended take again before confirming.');
+      }
+      resolveTakeBinding(state.take, { current: true });
+    }
+    const currentAccount = confirmedAccount || observedAccount;
     if (currentAccount) {
       assertAccountActive(currentAccount);
     }
+    const takeAttempt = { jobId: job.id, status: 'invocation_pending', mediaIds: [] };
+    if (takeBinding) recordTakeConfirmation(takeBinding, rawId.trim(), takeAttempt);
     if (isPaidVideo) {
-      reserveProjectCredits({
-        account: currentAccount,
-        projectId,
-        operationId: `confirm:${rawId.trim()}`,
-        credits: quote.total,
-        cap: effectiveProjectCap,
-      });
+      try {
+        reserveProjectCredits({
+          account: currentAccount,
+          projectId,
+          operationId: `confirm:${rawId.trim()}`,
+          credits: quote.total,
+          cap: effectiveProjectCap,
+        });
+      } catch (error) {
+        if (takeBinding) {
+          try {
+            recordTakeConfirmation(takeBinding, rawId.trim(), { ...takeAttempt, status: 'not_invoked' });
+          } catch (clearError) {
+            logger.warn('Could not clear uninvoked take confirmation', { jobId: job.id, error: clearError.message });
+          }
+        }
+        throw error;
+      }
     }
     state.confirmationJobId = job.id;
 
@@ -348,13 +381,25 @@ export async function commitPreparedGeneration(args = {}) {
       ? (state.type === 'image'
           ? observeImageSubmission(page, submissionPrompt, { expectedAccount: currentAccount })
           : state.type === 'video'
-            ? observeVideoSubmission(page, submissionPrompt, { expectedAccount: currentAccount })
+            ? observeVideoSubmission(page, submissionPrompt, { expectedAccount: currentAccount, expectedProjectId: takeBinding?.projectId })
             : null)
       : null;
 
     await found.locator.click({ timeout: 8000 });
 
     const observedAck = submissionAcknowledgement ? await submissionAcknowledgement : null;
+    let takeEvidence = null;
+    if (takeBinding) {
+      const mediaIds = observedAck?.acknowledged && observedAck.rpc ? observedAck.telemetry?.mediaIds || [] : [];
+      const status = observedAck?.acknowledged ? 'acknowledged' : 'submission_unknown';
+      try {
+        recordTakeConfirmation(takeBinding, rawId.trim(), { jobId: job.id, status, mediaIds });
+        takeEvidence = { ...state.take, mediaIds };
+      } catch (error) {
+        logger.warn('Could not persist take acknowledgement', { jobId: job.id, error: error.message });
+        takeEvidence = { ...state.take, evidenceUnavailable: true, mediaIds };
+      }
+    }
     if (observedAck && !observedAck.acknowledged) {
       const result = {
         status: observedAck.safetyTripped ? 'blocked' : 'submission_unknown',
@@ -368,6 +413,7 @@ export async function commitPreparedGeneration(args = {}) {
         type: state.type,
         jobId: job.id,
         preparedJobId: rawId,
+        ...(takeEvidence ? { take: takeEvidence } : {}),
         clicked: true,
         remoteStatus: observedAck.safetyTripped ? 'blocked' : 'submission_unknown',
         submissionAcknowledged: false,
@@ -471,12 +517,14 @@ export async function commitPreparedGeneration(args = {}) {
     }
 
     const quoteLabel = isPaidVideo ? `${quote.total} credits` : '0 credits (free)';
-    const pollHint = 'Local queue completion only means the submission handler finished, not that Flow finished rendering. Verify the new remote asset is ready before calling flow_download_latest. Do not re-click Generate.';
+    const downloadTool = takeEvidence ? 'flow_take' : 'flow_download_latest';
+    const pollHint = `Local queue completion only means the submission handler finished, not that Flow finished rendering. Verify the new remote asset is ready before calling ${downloadTool}. Do not re-click Generate.`;
     const finalResult = {
       status: portrait?.verified ? 'completed' : detected ? 'output_detected' : 'submitted',
       type: state.type,
       preparedJobId: rawId,
       jobId: job.id,
+      ...(takeEvidence ? { take: takeEvidence } : {}),
       model_used: state.model_used,
       quote,
       ...(observedAck ? {
@@ -498,7 +546,7 @@ export async function commitPreparedGeneration(args = {}) {
       next: {
         inspect: 'flow_screenshot',
         until: 'new remote asset visibly ready (not local queue completion)',
-        then: 'flow_download_latest',
+        then: downloadTool,
         note: pollHint,
       },
       message: portrait?.verified

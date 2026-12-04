@@ -6,6 +6,7 @@ This is a human/agent planning document, not an MCP tool payload. Keep only appr
 - Subject/product and verified features:
 - Audience and platform:
 - Core message, permitted claims, and claims to avoid:
+- Claim register with stable IDs, exact factual wording or values, and source locators:
 - Offer and single call to action (if applicable):
 - Persona/character, consent, and reuse preference:
 - Setting, wardrobe, palette, brand assets, and tone:
@@ -21,3 +22,5 @@ This is a human/agent planning document, not an MCP tool payload. Keep only appr
 - Brief approval and unresolved decisions:
 
 A brief approval is creative approval, not permission to spend. Record spending approval separately and never infer an increased project budget from the requested result.
+
+For an informational story, register each claim with `id`, `statement`, and a `source` containing `reference` and `locator`. Use a precise locator such as a dataset row, interview timestamp, or publication page. Include `source.version` if the reference can change in place. Claims start with `reviewState: "pending"` unless you supply a recorded approval.

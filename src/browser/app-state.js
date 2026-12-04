@@ -78,8 +78,14 @@ export function isLoadingHtml({ bodyText = '', html = '' } = {}) {
 //   html source. bodyText alone (tag-free) can never prove structure.
 // - Non-Flow origins are `unknown` (non-flow-origin), never `ready`,
 //   even with a generic textarea on screen.
-export function classifyAppState({ url = '', title = '', bodyText = '', html = '' } = {}) {
+export function classifyAppState({ url = '', title = '', bodyText = '', html = '', surface = null } = {}) {
   const allowedUrl = isFlowUrl(url);
+  if (allowedUrl && surface?.kind === 'dialog') {
+    return { allowedUrl, app: 'blocked', reason: 'foreground-dialog' };
+  }
+  if (allowedUrl && surface?.kind === 'project_picker') {
+    return { allowedUrl, app: 'ready', reason: 'flow-project-picker' };
+  }
   if (isErrorHtml({ title, bodyText, url })) {
     return { allowedUrl, app: 'error_404', reason: 'error-page' };
   }

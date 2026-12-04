@@ -247,10 +247,10 @@ export async function findSettingsPanel(page) {
     // Wrong panel (changelog/grid/dropdown-suggestion/empty shell): do not reuse.
     logger.warn('Rejecting non-settings panel (DOM ownership)', { reason: verified.reason });
   }
-  // Legacy "Generating will use" fallback only when DOM structure verifies.
+  // Legacy "Generating will use" fallback only when visible and DOM structure verifies.
   try {
-    const legacy = page.locator('div').filter({ hasText: /Generating will use/ }).first();
-    if ((await legacy.count().catch(() => 0)) > 0) {
+    const legacy = page.locator('div:visible').filter({ hasText: /Generating will use/ }).first();
+    if ((await legacy.count().catch(() => 0)) > 0 && await legacy.isVisible().catch(() => false)) {
       const verified = await isVerifiedSettingsPanel(legacy);
       if (verified.structure === null) return legacy;
       if (verified.isSettings) return legacy;
@@ -327,6 +327,150 @@ function selectedStateOf(el) {
   return false;
 }
 
+function durationSliderExtractor(root, shouldFocus = false) {
+  const candidates = Array.from(root.querySelectorAll('input[type="range"], [role="slider"]'));
+  if (candidates.length === 0) return null;
+  const visibleBox = (el) => {
+    const host = el.closest('mat-slider, .mdc-slider, [class*="slider"]') || el;
+    const r = host.getBoundingClientRect();
+    return r && r.width > 0 && r.height > 0 ? r : null;
+  };
+  const visible = candidates.filter((el) => visibleBox(el));
+  const pool = visible.length > 0 ? visible : candidates;
+  const isDurationHint = (el) => {
+    const hint = [
+      el.getAttribute('aria-label'),
+      el.getAttribute('aria-valuetext'),
+      el.closest('div, section, mat-slider')?.textContent,
+    ].filter(Boolean).join(' ');
+    return /\b(length|duration|sec|seconds)\b/i.test(hint);
+  };
+  const el = pool.find((c) => c.tagName === 'INPUT' && isDurationHint(c))
+    || pool.find(isDurationHint)
+    || (pool.length <= 2 ? (pool.find((c) => c.tagName === 'INPUT') || pool[0]) : null);
+  if (!el) return null;
+  if (shouldFocus && typeof el.focus === 'function') {
+    el.focus();
+  }
+  const numAttr = (val) => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  };
+  const min = numAttr(el.getAttribute('aria-valuemin') ?? el.min);
+  const max = numAttr(el.getAttribute('aria-valuemax') ?? el.max);
+  const rawStep = numAttr(el.getAttribute('aria-step') ?? el.step);
+  const step = rawStep && rawStep > 0 ? rawStep : 1;
+  const sliderNum = numAttr(el.getAttribute('aria-valuenow') ?? (el.tagName === 'INPUT' ? el.value : null));
+  const valText = (el.getAttribute('aria-valuetext') || '').match(/(\d+)\s*(?:s|sec|seconds?)\b/i);
+  const rootText = root.innerText || root.textContent || '';
+  const lengthLabel = rootText.match(/\blength(?![a-z])[\s\S]{0,40}?(\d+)\s*(?:s|sec|seconds?)\b/i);
+  const displaySec = lengthLabel ? Number(lengthLabel[1]) : valText ? Number(valText[1]) : sliderNum;
+  const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'
+    || el.closest('mat-slider[aria-disabled="true"], [disabled]'));
+  const box = visibleBox(el);
+  return {
+    min,
+    max,
+    step,
+    sliderNum,
+    displaySec,
+    disabled,
+    trackRect: box ? { x: box.x, y: box.y, width: box.width, height: box.height } : null,
+  };
+}
+
+async function readDurationSlider(panel, shouldFocus = false) {
+  if (!panel || typeof panel.evaluate !== 'function') return null;
+  return panel.evaluate(durationSliderExtractor, shouldFocus).catch(() => null);
+}
+
+async function setPanelDurationSlider(page, panel, wantText) {
+  const targetMatch = String(wantText || '').trim().match(/^(\d+)\s*s?$/i);
+  const targetSec = targetMatch ? Number(targetMatch[1]) : NaN;
+  if (!Number.isFinite(targetSec)) return null;
+
+  let state = await readDurationSlider(panel, false);
+  if (!state) return null;
+  const fail = (detail) => ({ ok: false, verified: false, kind: 'duration', detail });
+  if (state.disabled) return fail('duration slider is disabled');
+  if (state.displaySec === targetSec) {
+    logger.info('Prompt-bar duration slider already set — no change', { want: wantText, current: state.displaySec });
+    return { ok: true, verified: true, kind: 'duration', detail: `${targetSec}s (already set)` };
+  }
+
+  state = await readDurationSlider(panel, true);
+  if (!state) return fail('duration slider vanished during interaction');
+
+  let unchanged = 0;
+  let prevDisplay = state.displaySec;
+  let prevSliderNum = state.sliderNum;
+  let crossedTarget = false;
+  if (state.displaySec != null) {
+    for (let i = 0; i < 32 && state.displaySec !== targetSec; i++) {
+      const key = targetSec > state.displaySec ? 'ArrowRight' : 'ArrowLeft';
+      await page.keyboard.press(key).catch(() => {});
+      await page.waitForTimeout(70);
+      const next = await readDurationSlider(panel, false);
+      if (!next) break;
+      state = next;
+      if (state.displaySec === targetSec) break;
+      if (prevDisplay != null && state.displaySec != null
+        && ((prevDisplay < targetSec && state.displaySec > targetSec) || (prevDisplay > targetSec && state.displaySec < targetSec))) {
+        crossedTarget = true;
+        break;
+      }
+      if (state.displaySec === prevDisplay && state.sliderNum === prevSliderNum) {
+        unchanged++;
+        if (unchanged >= 2) break;
+      } else {
+        unchanged = 0;
+        prevDisplay = state.displaySec;
+        prevSliderNum = state.sliderNum;
+      }
+    }
+  }
+
+  // Fallback for pointer-only sliders or unknown initial values: click track proportionally, then fine-step.
+  if (!crossedTarget && state.displaySec !== targetSec
+    && (unchanged >= 2 || state.displaySec == null)
+    && state.trackRect?.width > 10 && state.min != null && state.max != null && state.max > state.min) {
+    const ratio = Math.min(1, Math.max(0, (targetSec - state.min) / (state.max - state.min)));
+    await page.mouse.click(
+      state.trackRect.x + state.trackRect.width * ratio,
+      state.trackRect.y + state.trackRect.height / 2,
+    ).catch(() => {});
+    await page.waitForTimeout(150);
+    state = await readDurationSlider(panel, true);
+    for (let i = 0; state && state.displaySec != null && state.displaySec !== targetSec && i < 8; i++) {
+      const before = state.displaySec;
+      const key = targetSec > before ? 'ArrowRight' : 'ArrowLeft';
+      await page.keyboard.press(key).catch(() => {});
+      await page.waitForTimeout(70);
+      const next = await readDurationSlider(panel, false);
+      if (!next || next.displaySec === before) break;
+      state = next;
+      if ((before < targetSec && state.displaySec > targetSec) || (before > targetSec && state.displaySec < targetSec)) {
+        crossedTarget = true;
+        break;
+      }
+    }
+  }
+
+  await page.waitForTimeout(250);
+  state = await readDurationSlider(panel, false);
+  if (state?.displaySec === targetSec) {
+    await takeScreenshot(page, 'bar-duration-set');
+    logger.info('Prompt-bar duration slider set + verified', { want: wantText, current: state.displaySec });
+    return { ok: true, verified: true, kind: 'duration', detail: `${targetSec}s (slider)` };
+  }
+  await takeScreenshot(page, 'bar-duration-mismatch');
+  if (crossedTarget) {
+    return fail(`duration "${wantText}" is not a supported step on the slider (observed ${state?.displaySec ?? 'unknown'}s)`);
+  }
+  return fail(`duration slider at ${state?.displaySec ?? 'unknown'}s (wanted ${targetSec}s)`);
+}
+
 /**
  * Pick one toggle option inside an OPEN settings panel. Skips the click when
  * the option already reads selected (aria-checked — mat-button-toggle).
@@ -342,6 +486,10 @@ async function pickPanelToggle(page, panel, kind, wantText, matchRe) {
     opt = panel.locator('button, [role="option"], [role="menuitem"], li').filter({ hasText: containsRe }).first();
   }
   if (!(await opt.isVisible({ timeout: 4000 }).catch(() => false))) {
+    if (kind === 'duration') {
+      const sliderRes = await setPanelDurationSlider(page, panel, wantText);
+      if (sliderRes) return sliderRes;
+    }
     // Veo exposes fixed 8s/720p values on the composer chip rather than
     // selectable controls. Exact read-back is sufficient; never invent a
     // selectable option or substitute a different requested value.
@@ -521,11 +669,17 @@ export async function setPromptBarQuality(page, quality) {
  * getDurationVerdict; unknown blocks. No model-blind force here. */
 export async function setPromptBarDuration(page, duration) {
   const { parseDurationSyntax } = await import('./capabilities.js');
-  const want = parseDurationSyntax(duration);
-  if (!want) {
+  const canonical = parseDurationSyntax(duration);
+  const numeric = String(duration ?? '').trim().match(/^(\d+)\s*s?$/i);
+  const want = canonical || (numeric ? `${Number(numeric[1])}s` : null);
+  if (!want || Number(want.slice(0, -1)) < 1 || Number(want.slice(0, -1)) > 30) {
     return { ok: false, verified: false, kind: 'duration', detail: `unsupported duration "${duration}" (expected 4s/6s/8s/10s)` };
   }
-  return clickBarOption(page, 'duration', want, new RegExp(`^${want}$`, 'i'));
+  const res = await clickBarOption(page, 'duration', want, new RegExp(`^${want}$`, 'i'));
+  if (!canonical && res.ok && !String(res.detail || '').includes('slider') && !String(res.detail || '').includes('already set')) {
+    return { ok: false, verified: false, kind: 'duration', detail: `unsupported duration "${duration}" (expected 4s/6s/8s/10s)` };
+  }
+  return res;
 }
 
 /** Set model via the bottom-bar settings panel. Exact model names only.
@@ -736,7 +890,7 @@ export async function readToolState(page) {
       const dm = best.match(/(\d+)\s*s\b/i);
       if (dm) {
         const { parseDurationSyntax } = await import('./capabilities.js').catch(() => ({}));
-        state.duration = parseDurationSyntax ? parseDurationSyntax(`${dm[1]}s`) : `${dm[1]}s`;
+        state.duration = (parseDurationSyntax ? parseDurationSyntax(`${dm[1]}s`) : null) || `${dm[1]}s`;
       }
       // Quality actual (360p/720p): explicit token in combined chip.
       const qmQuality = best.match(/\b(360p|720p|1080p)\b/i);
@@ -833,6 +987,21 @@ export async function readAuthoritativeSettings(page) {
           else if (/^[x×]\s*[1-4]$/i.test(txt)) {
             const m = txt.match(/[1-4]/);
             if (m) out.quantity = Number(m[0]);
+          }
+        }
+        if (!out.duration) {
+          const scopeText = scope.innerText || scope.textContent || '';
+          const lengthMatch = scopeText.match(/\blength(?![a-z])[\s\S]{0,40}?(\d+)\s*(?:s|sec|seconds?)\b/i);
+          if (lengthMatch) {
+            out.duration = `${lengthMatch[1]}s`;
+          } else {
+            const slider = scope.querySelector('input[type="range"], [role="slider"]');
+            const valText = (slider?.getAttribute('aria-valuetext') || '').match(/(\d+)\s*(?:s|sec|seconds?)\b/i);
+            const rawVal = slider?.getAttribute('aria-valuenow') ?? (slider?.tagName === 'INPUT' ? slider.value : null);
+            if (valText) out.duration = `${valText[1]}s`;
+            else if (rawVal !== null && rawVal !== undefined && /^\d+$/.test(String(rawVal).trim())) {
+              out.duration = `${String(rawVal).trim()}s`;
+            }
           }
         }
         return out;
@@ -1064,6 +1233,7 @@ export async function detectPageElements() {
       inputs: [],
       links: [],
       dropdowns: [],
+      sliders: [],
       headings: [],
       labels: [],
     };
@@ -1110,6 +1280,20 @@ export async function detectPageElements() {
       result.dropdowns.push({
         label: label.substring(0, 60),
         visible: isShown(el),
+      });
+    });
+
+    document.querySelectorAll('input[type="range"], [role="slider"]').forEach(el => {
+      const host = el.closest('mat-slider, .mdc-slider, [class*="slider"]') || el;
+      result.sliders.push({
+        tag: el.tagName,
+        ariaLabel: el.getAttribute('aria-label') || null,
+        min: el.getAttribute('aria-valuemin') ?? el.min ?? null,
+        max: el.getAttribute('aria-valuemax') ?? el.max ?? null,
+        step: el.getAttribute('aria-step') ?? el.step ?? null,
+        value: el.getAttribute('aria-valuenow') ?? el.value ?? null,
+        valueText: el.getAttribute('aria-valuetext') || null,
+        visible: isShown(host),
       });
     });
 

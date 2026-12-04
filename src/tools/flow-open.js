@@ -7,10 +7,11 @@ import { assertFlowUrl, clampWaitFor, isFlowUrl } from '../utils/sanitize.js';
 import { withUiTransaction } from '../browser/ui-transaction.js';
 import {
   classifyAppState,
-  shellReadyFromHtml,
   extractObservedAccount,
   verifyAccountState,
 } from '../browser/app-state.js';
+import { readVisibleSurface } from '../browser/visible-surface.js';
+import { missingProjectNextAction, recordVerifiedProject } from '../navigation/project-navigator.js';
 
 export async function handleFlowOpen(args) {
   const rawUrl = args.url || get('flowUrl', 'https://flow.google.com/');
@@ -28,17 +29,25 @@ export async function handleFlowOpen(args) {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForSelector('body', { timeout: 15000 }).catch(() => {});
 
-      let currentUrl, pageTitle, pageContent, html, appState;
+      let currentUrl, pageTitle, pageContent, html, appState, surface;
+      let pickerFirstSeen = null;
       const readinessDeadline = Date.now() + (explicitWait ? waitFor : 12000);
       for (;;) {
         currentUrl = page.url();
         pageTitle = await page.title().catch(() => '');
-        pageContent = await page.textContent('body').catch(() => '') || '';
+        pageContent = typeof page.innerText === 'function'
+          ? await page.innerText('body').catch(() => '')
+          : await page.textContent('body').catch(() => '');
         html = typeof page.content === 'function' ? await page.content().catch(() => '') : '';
-        appState = classifyAppState({url:currentUrl,title:pageTitle,bodyText:pageContent,html});
-        const readyNow = ['auth_needed', 'error_404'].includes(appState.app)
-          || (appState.app === 'ready' && (shellReadyFromHtml(html) || ['flow-character-editor', 'flow-tools-gallery'].includes(appState.reason)));
-        if (readyNow || Date.now() >= readinessDeadline) break;
+        surface = await readVisibleSurface(page);
+        appState = classifyAppState({url:currentUrl,title:pageTitle,bodyText:pageContent,html,surface});
+        const readyNow = ['auth_needed', 'error_404', 'ready', 'blocked'].includes(appState.app);
+        // The picker button mounts before the account's project cards arrive.
+        // Give cards a short opportunity to populate, including on empty accounts.
+        const emptyPicker = surface?.kind === 'project_picker' && surface.projects.length === 0;
+        if (emptyPicker) pickerFirstSeen ??= Date.now();
+        const awaitingCards = emptyPicker && Date.now() - pickerFirstSeen < 2000;
+        if ((readyNow && !awaitingCards) || Date.now() >= readinessDeadline) break;
         await page.waitForTimeout(Math.min(250, Math.max(1, readinessDeadline - Date.now())));
       }
       await takeScreenshot(page, 'flow-opened').catch(() => {});
@@ -49,7 +58,7 @@ export async function handleFlowOpen(args) {
       // of a sign-in string. Error/loading pages report account unverified
       // (null), never flipping an independently verified account to false.
       const allowedUrl = isFlowUrl(currentUrl);
-      const shellReady = shellReadyFromHtml(html) || ['flow-character-editor','flow-tools-gallery'].includes(appState.reason);
+      const shellReady = appState.app === 'ready';
       const isAuth = appState.app === 'auth_needed' || currentUrl.includes('accounts.google.com');
       const isError = appState.app === 'error_404';
       const isLoading = appState.app === 'loading';
@@ -61,12 +70,20 @@ export async function handleFlowOpen(args) {
       const isLoggedIn = accountVerified && !isAuth && !isError && allowedUrl && appState.app === 'ready';
       const isFlowPage = allowedUrl && !isError && shellReady;
 
+      if (appState.reason === 'foreground-dialog') {
+        return {
+          status: 'blocked', url: currentUrl, title: pageTitle, isLoggedIn: accountVerified,
+          isFlowPage: false, allowedUrl, app: 'blocked', account, surface: surface.kind,
+          blocker: surface.name, projectState: 'unknown', nextAction: surface.nextAction,
+        };
+      }
       if (isError) {
         return {
           status: 'blocked', url: currentUrl, title: pageTitle,
           isLoggedIn: false, isFlowPage: false,
           allowedUrl, app: 'error_404', account,
           blocker: 'app-error-404: Flow error page; allowed URL is not usable app state',
+          nextAction: missingProjectNextAction(currentUrl),
         };
       }
       if (isAuth) {
@@ -90,6 +107,8 @@ export async function handleFlowOpen(args) {
           status: 'blocked', url: currentUrl, title: pageTitle,
           isLoggedIn: false, isFlowPage,
           allowedUrl, app: 'ready', account,
+          surface: surface?.kind || appState.reason,
+          nextAction: 'Switch to the configured Google account and check status again.',
           blocker: `wrong-account: observed ${observedAccount} does not exactly match expected ${expectedAccount}`,
         };
       }
@@ -98,10 +117,13 @@ export async function handleFlowOpen(args) {
           status: 'account_unverified', url: currentUrl, title: pageTitle,
           isLoggedIn: false, isFlowPage,
           allowedUrl, app: 'ready', account,
+          surface: surface?.kind || appState.reason,
+          nextAction: 'Verify the signed-in Google account and check status again.',
           blocker: 'account-unverified: no positive exact account token on this page; not logged in',
         };
       }
 
+      if (currentUrl.includes('/project/')) recordVerifiedProject(currentUrl, account.observed);
       return {
         status: 'connected',
         url: currentUrl,
@@ -110,6 +132,8 @@ export async function handleFlowOpen(args) {
         isFlowPage,
         allowedUrl, app: 'ready', account,
         blocker: null,
+        surface: surface?.kind || appState.reason,
+        ...(surface?.kind === 'project_picker' && { projects: surface.projects, nextAction: surface.nextAction }),
       };
     });
   } catch (err) {

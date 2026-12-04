@@ -23,6 +23,8 @@ Use the tool definitions exposed by the connected server, not names copied from 
 | List exact `@` references available in the project | `flow_list_mention_options` |
 | Generate a video shot | `flow_generate_video` |
 | Submit a prepared paid generation | `flow_generate_confirm` |
+| Approve or retrieve a generated take for a storyboard shot | `flow_take` |
+| Score visual quality and flag factual or caption errors | `flow_review_video` |
 | Download a completed exact asset | `flow_download_latest` with `asset_id` where needed |
 
 - `flow_generate_image`: `prompt`, `model`, `ratio`, `reference_images`, `ingredients`, `use_character`, `use_scene`, `project_name`, `campaign`, `auto_confirm:false`, and optionally `max_credits`. Open the intended project first; the image tool does not advertise `project_url`.
@@ -50,6 +52,8 @@ A brief or beat-sheet approval does not authorize spending. Conversely, explicit
 
 `flow_download_latest` accepts `project_url` for an existing project and optional exact `asset_id` from returned choices. When the result is ambiguous, select the intended asset explicitly. A thumbnail identity token may be tied to the current visible library; refresh choices after reloading. Preserve the verified original and record all derived copies.
 
+For a storyboard shot, pass its `scriptId`, current `revisionId`, and `shotId` to `flow_generate_video`. The shot must be a generated video assigned to the story's verified Flow account and project. Keep the `take` keys returned by preparation and confirm using its job ID. With the completed videos visible, call `flow_take` with `action: "candidates"` and those keys. `submission_media_id` indicates an asset ID observed in the generation response. `creator_selection_required` means the creator must identify the intended video in the gallery. After reviewing the variants, call `flow_take` with `action: "approve"` and the exact `assetId` to save the original. Call `action: "get"` with the same keys to retrieve and hash-check the saved file without opening Flow. If the bytes are missing or changed, the result describes recovery and supplies the recorded hash.
+
 ## Local planning and editing
 
-`flow_script_create`, `flow_script_update`, `flow_script_status`, and `flow_script_review` support revisioned local planning. `flow_script_run` supports bounded local candidate intent, explicit local import, and review artifacts; it does not drive an autonomous remote video pipeline. Do not imply a generic brief or shot template is already a valid script-schema payload.
+`flow_script_create`, `flow_script_update`, `flow_script_status`, and `flow_script_review` support revisioned local planning. `flow_review_video` evaluates creator-supplied visual scores separately from factual/editorial findings (`needs_factual_correction`) and routes caption or overlay errors to the editable track instead of unnecessary video regeneration. `flow_script_run` supports bounded local candidate intent, explicit local import, and review artifacts; it does not drive an autonomous remote video pipeline. Do not imply a generic brief or shot template is already a valid script-schema payload.

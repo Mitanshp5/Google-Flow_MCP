@@ -12,6 +12,7 @@
   },
   "references": [],
   "shots": [],
+  "provenance": null,
   "edit": {
     "orderedInputs": [],
     "outputPath": null,
@@ -27,7 +28,8 @@
   },
   "recordingGuidance": {
     "references": "Record path, source, rights, consent when relevant, intended role, observed project name/identity, and approval.",
-    "shots": "Record shot ID, requested/observed settings, exact reference set/roles, preparation job, authorization, quote, submission outcome, remote completion evidence, selected asset identity, verified original download path, working-copy path, and visual/audio review.",
+    "provenance": "Copy flow_script_status provenance for the delivery revision. Attach claim IDs to the corresponding cues and artwork in the assembly manifest and record their final timeline ranges from the assembly report.",
+    "shots": "Record shot ID, requested/observed settings, exact reference set/roles, preparation job, authorization, quote, submission outcome, remote completion evidence, working-copy path, and visual/audio review. For a tracked video, copy the flow_take get result into approvedTake. It carries the exact story/revision/shot/job, identity evidence, verified original path and SHA-256.",
     "unknown": "Keep missing observations null; never manufacture IDs, success, zero spend, audio, or readiness."
   }
 }

@@ -44,11 +44,45 @@ export function classifyVideoVerdict(overallScore) {
   return 'unusable';
 }
 
+export const FACTUAL_CATEGORIES = ['value', 'unit', 'label', 'spoken_claim', 'diagram_relationship'];
+export const CORRECTION_TRACKS = ['caption', 'narration', 'overlay', 'footage'];
+
+function factualCorrection(item) {
+  if (!item || item.status === 'verified_corrected') return null;
+  const text = String(item.description || '');
+  // Older review records only have a description. Recognize an explicit
+  // comparison, without treating every mention of a caption as a fact error.
+  const comparison = text.match(/\b(?:says|shows|reads)\s+([-+]?\d+(?:\.\d+)?%?)\s+(?:when|but)\s+.*?\b(?:says|shows|reads|is)\s+([-+]?\d+(?:\.\d+)?%?)/i);
+  const hasExplicitPair = item.observed !== undefined && item.expected !== undefined && item.observed !== item.expected;
+  if (!FACTUAL_CATEGORIES.includes(item.category) && !hasExplicitPair && (!comparison || comparison[1] === comparison[2])) return null;
+  let track = item.track;
+  if (!track) {
+    if (/caption|subtitle/i.test(text)) track = 'caption';
+    else if (item.category === 'spoken_claim') track = 'narration';
+    else track = 'overlay';
+  }
+  return {
+    category: item.category || 'value', track, description: text,
+    observed: item.observed ?? comparison?.[1] ?? null,
+    expected: item.expected ?? comparison?.[2] ?? null,
+    startSec: item.startSec ?? null, endSec: item.endSec ?? null,
+  };
+}
+
 export function generateAdvisoryFixGuide(dimensions = {}, findings = []) {
   const detectedIssues = new Set();
   const safeFindings = Array.isArray(findings) ? findings : [];
+  const recommendations = [];
 
   for (const item of safeFindings) {
+    if (item?.status === 'verified_corrected') continue;
+    const correction = factualCorrection(item);
+    if (correction) {
+      detectedIssues.add('factual_error');
+      const change = correction.expected ? ' to ' + correction.expected : '';
+      recommendations.push('Correct the ' + correction.track + change + ' and review the affected interval.');
+      continue;
+    }
     const severity = String(item?.severity || '').toUpperCase();
     const desc = String(item?.description || '').toLowerCase();
     if (severity === 'CRITICAL' || severity === 'HIGH') {
@@ -62,7 +96,6 @@ export function generateAdvisoryFixGuide(dimensions = {}, findings = []) {
     }
   }
 
-  const recommendations = [];
   if (detectedIssues.has('drift')) {
     recommendations.push("Simplify motion prompt and add 'steady camera, consistent silhouette'.");
   }
@@ -134,7 +167,10 @@ export function evaluateVideoReview({
   notes = null,
 } = {}) {
   const overallScore = computeOverallVideoScore(dimensions);
-  const verdict = classifyVideoVerdict(overallScore);
+  const visualVerdict = classifyVideoVerdict(overallScore);
+  const safeFindings = Array.isArray(findings) ? findings : [];
+  const corrections = safeFindings.map(factualCorrection).filter(Boolean);
+  const editorialDecision = corrections.length ? 'needs_factual_correction' : 'no_open_factual_findings';
   const fixGuide = generateAdvisoryFixGuide(dimensions, findings);
 
   return {
@@ -142,7 +178,10 @@ export function evaluateVideoReview({
     requiresAuthorizationForRegen: true,
     shotId,
     overallScore,
-    verdict,
+    visualVerdict,
+    verdict: corrections.length ? editorialDecision : visualVerdict,
+    editorialDecision,
+    corrections,
     weights: { ...VIDEO_REVIEW_WEIGHTS },
     dimensions: { ...dimensions },
     findings: Array.isArray(findings) ? findings : [],

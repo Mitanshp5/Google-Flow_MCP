@@ -1,7 +1,8 @@
 import { FlowError } from '../utils/errors.js';
 import { canonicalStringify } from '../domain/contracts.js';
 import { buildStoryDag } from './dag.js';
-import { resolveAllocatedBudgetConfig } from './budget.js';
+import { estimateShotCredits, resolveAllocatedBudgetConfig, SHOT_SOURCE_KINDS } from './budget.js';
+import { validateClaims, validateClaimUses } from './claims.js';
 
 export const SAFE_STORY_ID_RE = Object.freeze(/^[a-zA-Z0-9_-]{1,64}$/);
 export const VALID_ASPECT_RATIOS = Object.freeze(['16:9', '9:16', '1:1', '4:3', '3:4']);
@@ -183,6 +184,7 @@ export function validateStoryInput(rawInput = {}) {
     policy = {},
     governance = {},
     bible,
+    claims: rawClaims,
     scenes = [],
     shots = [],
     accountKey = null,
@@ -321,7 +323,7 @@ export function validateStoryInput(rawInput = {}) {
   }
   const sceneIds = new Set();
   for (const scene of scenes) {
-    if (typeof scene.id !== 'string' || !scene.id.trim()) {
+    if (typeof scene?.id !== 'string' || !scene.id.trim()) {
       throw new FlowError('INVALID_STORY_SCHEMA', '[INVALID_STORY_SCHEMA] Scene must have a non-empty ID', { scene });
     }
     if (sceneIds.has(scene.id)) {
@@ -339,8 +341,10 @@ export function validateStoryInput(rawInput = {}) {
   }
   const shotIds = new Set();
   const standardizedShots = [];
+  const claims = validateClaims(rawClaims);
+  const claimsById = new Map((claims || []).map((claim) => [claim.id, claim]));
 
-  for (const shot of shots) {
+  for (const [index, shot] of shots.entries()) {
     if (!shot || typeof shot !== 'object') {
       throw new FlowError('INVALID_STORY_SCHEMA', '[INVALID_STORY_SCHEMA] Shot card must be an object', { shot });
     }
@@ -568,6 +572,13 @@ export function validateStoryInput(rawInput = {}) {
     if (resolvedParentShotId !== undefined) standardizedShot.parentShotId = resolvedParentShotId;
     if (resolvedContinuity !== undefined) standardizedShot.continuity = resolvedContinuity;
 
+    if (shot.sourceKind !== undefined && !SHOT_SOURCE_KINDS.includes(shot.sourceKind)) {
+      throw new FlowError('INVALID_STORY_SCHEMA', `[INVALID_STORY_SCHEMA] shots.${index}.sourceKind must be one of ${SHOT_SOURCE_KINDS.join(', ')}`, {
+        shotId: shot.id, sourceKind: shot.sourceKind,
+      });
+    }
+    estimateShotCredits(standardizedShot, brief);
+    validateClaimUses(standardizedShot, claimsById, `shots.${index}.claimUses`);
     standardizedShots.push(standardizedShot);
   }
 
@@ -662,6 +673,7 @@ export function validateStoryInput(rawInput = {}) {
     },
     scenes,
     shots: standardizedShots,
+    ...(claims !== undefined ? { claims } : {}),
     timeline,
     accountKey: resolvedAccountKey,
     projectId: resolvedProjectId,

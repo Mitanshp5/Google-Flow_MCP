@@ -25,6 +25,8 @@ import { createOperationStore } from '../domain/operations.js';
 import { getFlowHome } from '../utils/config.js';
 import { getStory, findStoryForProject } from '../script/store.js';
 import { evaluateStoryBudget } from '../script/budget.js';
+import { assertTakeScope, resolveTakeBinding, saveTakePreparation } from '../script/take-store.js';
+import { readTakeComposerDigest } from '../browser/take-composer.js';
 import { getReservedProjectCredits } from '../utils/project-credit-budget.js';
 import {
   assertAccountActive,
@@ -86,6 +88,16 @@ export async function handleGenerateVideo(args) {
   if (args.prompt.trim().length > 8000) {
     throw new FlowError(ErrorCodes.INVALID_PARAMS, 'prompt must be ≤ 8000 characters');
   }
+  const takeBinding = args.revisionId !== undefined || args.shotId !== undefined
+    ? resolveTakeBinding(args, { current: true })
+    : null;
+  if (takeBinding && args.project_url && args.project_url.replace(/\/$/, '') !== takeBinding.projectUrl) {
+    throw new FlowError(ErrorCodes.INVALID_PARAMS, 'project_url must match the project bound to the shot.');
+  }
+  const sessionSubmission = getSessionScope()?.handlerSubmission;
+  if (takeBinding && sessionSubmission && args.confirm_generate === true) {
+    throw new FlowError(ErrorCodes.INVALID_PARAMS, 'Prepare a tracked shot first, then call flow_generate_confirm with that preparation job ID.');
+  }
   // Prompt scaffold: scene+action only, optics in UI selectors; model-aware audio gating.
   const preliminaryModel = selectVideoModel(args.model)?.name || args.model || null;
   let prompt = buildVideoPrompt({
@@ -99,10 +111,10 @@ export async function handleGenerateVideo(args) {
     negative: args.negative,
     includeStandardNegative: args.include_standard_negative === true,
   });
-  const durations = get('durations', ['4s', '6s', '8s', '10s']);
+  const durations = getUniverse().durations || get('durations', ['4s', '6s', '8s', '10s']);
   const rawDuration = args.duration ?? '4s';
   const requestedDuration = typeof rawDuration === 'number' ? `${rawDuration}s` : String(rawDuration);
-  const durationOk = normalizeDuration(requestedDuration, durations);
+  const durationOk = typeof rawDuration === 'number' ? requestedDuration : normalizeDuration(requestedDuration, durations);
   // Frames + ingredients planning before job creation (fail fast, no browser needed).
   const startFrame = resolveFrame(args.start_frame || args.hero_frame, 'start_frame');
   const endFrame = resolveFrame(args.end_frame, 'end_frame');
@@ -158,11 +170,15 @@ export async function handleGenerateVideo(args) {
     assertUiCurrent(epoch);
 
     // Ensure we're in a project context
-    await ensureProjectInContext(page, {
+    await ensureProjectInContext(page, takeBinding ? { project_url: takeBinding.projectUrl } : {
       name: args.project_name,
       campaign: args.campaign,
       project_url: args.project_url,
     });
+    if (takeBinding) {
+      const account = extractObservedAccount(await page.content().catch(() => ''));
+      assertTakeScope(takeBinding, page.url(), account);
+    }
 
     // Ensure we are on the main project composer page (not a subroute like /character or /tools)
     const curUrl = page.url() || '';
@@ -569,6 +585,10 @@ export async function handleGenerateVideo(args) {
       });
     }
 
+    const takeComposerDigest = takeBinding && await readTakeComposerDigest(page, settingsVerification.actual);
+    if (takeBinding && !takeComposerDigest) {
+      blockers.push({ field: 'take', code: 'TAKE_COMPOSER_UNVERIFIED', action: 'Verify the visible video editor settings and references, then prepare the shot again.' });
+    }
     const preparationVerified = isVideoPreparationVerified({
       settingsVerified: settingsVerification.verified,
       attachVerified,
@@ -579,7 +599,6 @@ export async function handleGenerateVideo(args) {
     });
     if (!preparationVerified) warnings.push('Preparation is unverified. Correct settings, reference uploads and slot assignments before generating.');
 
-    const sessionSubmission = getSessionScope()?.handlerSubmission;
     if (args.confirm_generate === true && sessionSubmission) {
       assertUiCurrent(epoch);
 
@@ -739,7 +758,7 @@ export async function handleGenerateVideo(args) {
           projectId: currentProjectId || boundStory.binding?.projectId,
         });
         storyBudget = evaluateStoryBudget(boundStory, { spentCredits: spent });
-        if (storyBudget.exceedsAllocatedBudget) {
+        if (storyBudget.exceedsAllocatedBudget || storyBudget.requiresRateEstimate) {
           warnings.push(storyBudget.question);
         }
       }
@@ -747,10 +766,19 @@ export async function handleGenerateVideo(args) {
       if (explicitScriptId) throw e;
     }
 
+    let take = null;
+    if (takeBinding && preparationVerified) {
+      assertTakeScope(takeBinding, page.url(), observedFinalAccount);
+      resolveTakeBinding(takeBinding, { current: true });
+      saveTakePreparation(takeBinding, { jobId: job.id, quantity: qty });
+      take = { scriptId: takeBinding.scriptId, revisionId: takeBinding.revisionId, shotId: takeBinding.shotId, jobId: job.id };
+    }
+
     jobQueue.completeJob(job.id, {
       status: preparationVerified ? 'ready_for_confirmation' : 'prepared_unverified',
       type: 'video',
       jobId: job.id,
+      ...(take ? { take, takeComposerDigest } : {}),
       ...(explicitScriptId ? { scriptId: explicitScriptId } : {}),
       ...(storyBudget ? { storyBudget } : {}),
       account: observedFinalAccount,

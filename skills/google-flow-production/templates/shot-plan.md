@@ -1,6 +1,6 @@
 # Shot Plan
 
-This planning template is not the `flow_script_create` JSON schema. If revisioned script tools are needed, translate the approved plan into their actual validated contract separately.
+For a revisioned story, start with the `flow_script_create` example in [tool-calls.json](tool-calls.json). Submit its `arguments` object. The example creates one 192-frame chart card and reports 8 usable seconds at 24 fps. Use the approved account and project binding for production.
 
 ## Campaign decisions
 
@@ -15,9 +15,11 @@ This planning template is not the `flow_script_create` JSON schema. If revisione
 
 - Shot ID and story order:
 - Beat and purpose:
+- Source kind (`generated_video`, `supplied_still`, `reused_clip`, or `local_graphic`):
 - Subject, product, setting, opening pose, and ending pose:
 - One clear visible action:
 - Spoken line / on-screen copy / sound request:
+- Claim IDs and the exact label, narration, caption, or visual that uses them:
 - Prompt:
 - Camera field:
 - Style field:
@@ -33,6 +35,14 @@ This planning template is not the `flow_script_create` JSON schema. If revisione
 - Submission authorization and result; unknown exposure:
 - Remote completion observation and selected asset identity:
 - Verified download path and visual/audio review:
+
+## Budget and claim review
+
+Set `sourceKind` on each shot. Only `generated_video` contributes generation credits. For generated shots, set `quantity` to the desired number of takes. Check `budget.perShotEstimate` for the assumed quantity and rate source. If a rate is unknown, budget from a preparation quote or a creator's estimate with the per-take `estimatedCredits` field. Confirmation still checks a live quote and the credit ceiling.
+
+Record factual labels, narration, captions, and visual claims as `shots[].claimUses` entries. Give each entry a stable `id` within the shot, a `kind` of `label`, `narration`, `caption`, or `visual`, its exact `text`, and the supporting `claimIds`. Use `startFrame` and exclusive `endFrame` to specify a range relative to the trimmed shot. The full trimmed shot is the default. Pass the same claim IDs to the assembly manifest for the corresponding cues and artwork.
+
+When a claim changes, `flow_script_update` flags each linked item in `invalidations.affectedClaimItems`. `flow_script_status` shows `provenance.itemsNeedingReview` with sources and planned timing. Verify the final time ranges against the assembly report after accounting for overlaps and edit changes. Once the source and each corrected item have been checked, set their `reviewState` to `approved` in a subsequent update. Use `provenance.sourceList` for the delivery source list.
 
 ## Edit check
 

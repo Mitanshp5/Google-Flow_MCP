@@ -2,7 +2,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-# Start the Google Flow Browser MCP server on macOS and Linux.
+# Start the Google Flow MCP server on macOS and Linux.
 
 log()  { echo "[$(date '+%Y-%m-%dT%H:%M:%S')] INFO  $*" >&2; }
 warn() { echo "[$(date '+%Y-%m-%dT%H:%M:%S')] WARN  $*" >&2; }
@@ -66,7 +66,7 @@ else
   NODE_ENTRY="$SERVER_ENTRY"
 fi
 
-log "Starting Google Flow Browser MCP server..."
+log "Starting Google Flow MCP server..."
 if [[ $DRY_RUN -eq 1 ]]; then
   log "--dry-run: would exec node \"$NODE_ENTRY\" cdpPort='$CDP_PORT' (nothing started)."
   exit 0

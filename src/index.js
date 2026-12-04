@@ -1,5 +1,6 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -8,6 +9,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { logger, closeLogger } from './utils/logger.js';
 import { normalizeToolResult } from './utils/tool-result.js';
+import { evaluateVideoReview } from './media/video-reviewer.js';
 import { launchKiaraProfile, navigateToFlow } from './browser/launch-profile.js';
 import { getPage, setBrowser, closeBrowser as closeBrowserConnection } from './browser/connect.js';
 import { verifyAccount as checkAccount } from './browser/account-check.js';
@@ -22,6 +24,7 @@ import { handleRenameImage } from './tools/rename-image.js';
 import { handleGenerateImage } from './tools/generate-image.js';
 import { handleGenerateVideo } from './tools/generate-video.js';
 import { handleDownloadLatest } from './tools/download-latest.js';
+import { handleTake } from './tools/take.js';
 import { handleCreateCharacter } from './tools/create-character.js';
 import { handleImportCharacter } from './tools/import-character.js';
 import { handleOpenCharacters } from './tools/open-characters.js';
@@ -50,6 +53,11 @@ import { guardUiPage } from './browser/guarded-page.js';
 import { withPage } from './browser/session-scope.js';
 
 const TOOL_DEFINITIONS = [
+  {
+    name: 'flow_review_video',
+    description: 'Evaluate creator-supplied visual scores and editorial findings. For a factual error provide category, correction track, expected value and optional time range. Mark verified_corrected after reviewing the edit. Local advisory review.',
+    inputSchema: schemas.flow_review_video.toJSONSchema({ io: 'input' }),
+  },
   {
     name: 'flow_connect',
     description: 'Launch Chrome with the configured Google profile, connect CDP, navigate to Google Flow, and verify account.',
@@ -140,7 +148,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'flow_status',
-    description: 'Check current connection status: browser connected, Flow page loaded, account verified, job queue state.',
+    description: 'Check browser connection, verified account, usable Flow surface, foreground dialog and queue. A signed-in project picker returns its visible project links.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -196,14 +204,14 @@ const TOOL_DEFINITIONS = [
         prompt: { type: 'string', description: 'Scene + action (optics in UI).' },
         model: { type: 'string', description: 'Model or auto.', default: 'auto' },
         ratio: { type: 'string', description: 'Aspect ratio.', default: '16:9', enum: ['16:9', '9:16'] },
-        duration: { type: 'string', description: 'Clip length (ingredients force 8s).', default: '4s', enum: ['4s', '6s', '8s', '10s'] },
-        quality: { type: 'string', description: '360p/720p.', enum: ['360p', '720p'] },
-        camera: { type: 'string', description: 'Camera move (push-in, pan, orbit, tracking).' },
+        duration: { type: 'string', description: 'Clip length (button toggle or Length slider seconds; ingredients force 8s).', default: '4s', enum: ['4s', '6s', '8s', '10s'] },
+        quality: { type: 'string', enum: ['360p', '720p'] },
+        camera: { type: 'string', description: 'Camera movement.' },
         style: { type: 'string', description: 'Look/mood/lighting.' },
-        subject: { type: 'string', description: 'Subject descriptor.' },
-        setting: { type: 'string', description: 'Setting line.' },
+        subject: { type: 'string' },
+        setting: { type: 'string' },
         audio: { type: 'object', description: 'Veo audio ({sfx, ambient, allowMusic, allowVoice, voiceProfiles, force}).' },
-        negative: { type: 'string', description: 'Negative constraints.' },
+        negative: { type: 'string' },
         include_standard_negative: { type: 'boolean', description: 'Append standard anti-text negative.', default: false },
         start_frame: { type: 'string', description: 'First-frame image path.' },
         end_frame: { type: 'string', description: 'Last-frame image path.' },
@@ -214,7 +222,9 @@ const TOOL_DEFINITIONS = [
         auto_confirm: { type: 'boolean', description: 'Reserved prepare-only.', default: false },
         confirm_generate: { type: 'boolean', description: 'Authorize paid submit.', default: false },
         max_credits: { type: 'number', description: 'Per-submit cap (default budget 50).' },
-        scriptId: { type: 'string', description: 'Optional story/script ID for pre-spend video budget enforcement.' },
+        scriptId: { type: 'string', description: 'Story budget ID.' },
+        revisionId: { type: 'string', description: 'Current revision. Pair with scriptId and shotId for take tracking.' },
+        shotId: { type: 'string', description: 'Shot to track.' },
         reference_images: { type: 'array', items: { type: 'string' }, description: 'Local reference image paths.' },
         ingredients: { type: 'array', items: { type: 'string' }, description: '@names from flow_list_mention_options.' },
         use_character: { type: 'string', description: 'Character @name.' },
@@ -224,6 +234,7 @@ const TOOL_DEFINITIONS = [
         project_url: { type: 'string', description: 'Direct Flow /project/ URL.' },
       },
       required: ['prompt'],
+      dependentRequired: { revisionId: ['scriptId', 'shotId'], shotId: ['scriptId', 'revisionId'] },
     },
   },
   {
@@ -244,6 +255,24 @@ const TOOL_DEFINITIONS = [
         asset_id: { type: 'string', description: 'Exact ID from current download choices. May be a thumbnail: token bound to the visible library, not a remote media UUID. Refresh choices after reloading Flow; explicit selection never claims newest.' },
         project_url: { type: 'string', description: 'Exact existing https://flow.google.com/project/<id> URL. Opens that project before discovery; never creates one. Omit to preserve the current project.' },
     } },
+  },
+  {
+    name: 'flow_take',
+    description: 'List videos for a tracked preparation job, approve an explicit gallery candidate, or retrieve the verified approved file by story revision, shot and preparation job. Approve saves the original video. Get checks its SHA-256 and runs without a browser.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['candidates', 'approve', 'get'] },
+        scriptId: { type: 'string', description: 'Story ID returned by the tracked video preparation.' },
+        revisionId: { type: 'string', description: 'Immutable revision ID returned by the video preparation.' },
+        shotId: { type: 'string', description: 'Shot ID returned by the video preparation.' },
+        jobId: { type: 'string', pattern: '^[a-f0-9]{8}$', description: 'Preparation job ID returned by flow_generate_video.' },
+        assetId: { type: 'string', description: 'Exact candidate ID returned by flow_take candidates, required for approve.' },
+      },
+      required: ['action', 'scriptId', 'revisionId', 'shotId', 'jobId'],
+      additionalProperties: false,
+      allOf: [{ if: { properties: { action: { const: 'approve' } } }, then: { required: ['assetId'] }, else: { not: { required: ['assetId'] } } }],
+    },
   },
 
   {
@@ -349,44 +378,17 @@ const TOOL_DEFINITIONS = [
 
   {
     name: 'flow_script_create',
-    description: 'Create a structured script, bible, continuity DAG, and story budget allocation (defaults to 50 credits; calculates required video credits and prompts to approve a higher budget before spending a single video credit when estimated cost exceeds allocated budget).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        scriptId: { type: 'string', description: 'Optional explicit script UUID or identifier.' },
-        brief: { type: 'object', description: 'Script brief: title, aspectRatio, fps, targetDurationSec.' },
-        binding: { type: 'object', description: 'Account and project binding: accountKey, projectId.' },
-        policy: { type: 'object', description: 'Bounded policy limits: candidateLimit, timeBudgetSec, creditCap.' },
-        allocatedBudget: { type: 'number', description: 'Total credits allocated for this story (defaults to 50). If estimated story video cost exceeds this, video spend is blocked until allocatedBudget is increased.' },
-        governance: { type: 'object', description: 'Governance: privacyMode, referenceRights, reviewAuthority.' },
-        bible: { type: 'object', description: 'Continuity bible: characters, locations, props with semantic IDs.' },
-        scenes: { type: 'array', description: 'Ordered scene list referencing bible locations.' },
-        shots: { type: 'array', description: 'Ordered shot cards with trim ranges, transition handles, and expected continuity states.' },
-        accountKey: { type: 'string', description: 'Optional top-level accountKey.' },
-        projectId: { type: 'string', description: 'Optional top-level projectId.' },
-      },
-      required: ['brief', 'bible'],
-    },
+    description: 'Create a revisioned storyboard with explicit account and project bindings, mixed-media video credit estimates, and optional claim provenance. The allocated budget defaults to 50 credits. This tool performs local planning with zero credit spend.',
+    inputSchema: z.toJSONSchema(schemas.flow_script_create, { io: 'input' }),
   },
   {
     name: 'flow_script_update',
-    description: 'Update script brief, bible, shots, or allocatedBudget under CAS revision control, computing semantic invalidations and recalculating story video credit budget (local planning only, zero credit spend).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        scriptId: { type: 'string', description: 'Target script UUID.' },
-        expectedRevision: { type: 'number', description: 'Expected current revision number.' },
-        patch: { type: 'object', description: 'Fields to update (brief, bible, scenes, shots, policy, allocatedBudget).' },
-        allocatedBudget: { type: 'number', description: 'Optional top-level total allocated credit budget for this story.' },
-        accountKey: { type: 'string', description: 'Optional accountKey verification.' },
-        projectId: { type: 'string', description: 'Optional projectId verification.' },
-      },
-      required: ['scriptId', 'expectedRevision'],
-    },
+    description: 'Update a script at its expected revision. Recalculates video credit estimates and reports which editorial items need review when claim wording or sources change. This tool performs local planning with zero credit spend.',
+    inputSchema: z.toJSONSchema(schemas.flow_script_update, { io: 'input' }),
   },
   {
     name: 'flow_script_status',
-    description: 'Query script continuity status, shot readiness, calculated video credit requirement vs allocated budget (default 50), blocking prerequisites, and actionable planning steps (local planning only, zero credit spend).',
+    description: 'Query shot readiness, credit estimates and unresolved rates, blocking prerequisites, and claim provenance with affected editorial items and a source list. This tool performs local planning with zero credit spend.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -489,7 +491,7 @@ async function handleNativeToolCall(name, args) {
   if (generation && pendingGeneration.size) {
     throw new FlowError('JOB_IN_PROGRESS', 'A generation preparation already owns or is waiting for UI access.');
   }
-  if (ownTransaction.has(name)) {
+  if (ownTransaction.has(name) || (name === 'flow_take' && args?.action !== 'get')) {
     if (generation) pendingGeneration.add(name);
     try {
       return await withUiTransaction(async ({ epoch }) => {
@@ -518,6 +520,10 @@ async function dispatchToolCall(name, args, epoch) {
   logger.info('Tool called', { tool: name, args: args ? JSON.stringify(args).substring(0, 200) : 'none' });
 
   switch (name) {
+    case 'flow_review_video': {
+      const review = evaluateVideoReview(parseOrThrow(schemas.flow_review_video, args, name));
+      return { content: [{ type: 'text', text: JSON.stringify(review) }] };
+    }
     case 'flow_connect': {
       const v = parseOrThrow(schemas.flow_connect, args, 'flow_connect');
       const result = await launchKiaraProfile(v.headless, { cdpPort: v.cdpPort });
@@ -696,6 +702,12 @@ async function dispatchToolCall(name, args, epoch) {
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
     }
 
+    case 'flow_take': {
+      const v = parseOrThrow(schemas.flow_take, args, 'flow_take');
+      const result = await handleTake(v);
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    }
+
 
 
 
@@ -840,7 +852,7 @@ async function dispatchToolCall(name, args, epoch) {
 }
 
 const server = new Server(
-  { name: 'google-flow-browser-mcp', version: '1.1.0' },
+  { name: 'google-flow-mcp', version: '1.1.0' },
   { capabilities: { tools: {} } }
 );
 
@@ -910,7 +922,7 @@ export async function startServer() {
   process.once('SIGTERM', () => shutdown('SIGTERM'));
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  logger.info('Google Flow Browser MCP server running on stdio');
+  logger.info('Google Flow MCP server running on stdio');
 }
 
 function isDirectEntry() {

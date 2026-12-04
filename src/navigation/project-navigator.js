@@ -75,6 +75,31 @@ export function saveProjects(data) {
   fs.renameSync(tmp, file);
 }
 
+// Only an actual, usable project page establishes access. A picker tile or
+// last-used timestamp alone cannot confirm that this account can open a project.
+export function recordVerifiedProject(url, account) {
+  const id = extractProjectId(url);
+  if (!id || !account) return;
+  const store = loadProjects();
+  const entry = store.projects?.find(project => typeof project?.url === 'string' && extractProjectId(project.url) === id);
+  if (!entry) return;
+  entry.last_verified = new Date().toISOString();
+  entry.last_verified_account = account;
+  try { saveProjects(store); }
+  catch (err) { logger.warn('Could not record verified project access', { error: err.message }); }
+}
+
+/**
+ * Build a project-specific recovery hint when a Flow URL returns 404.
+ */
+export function missingProjectNextAction(url) {
+  const id = typeof url === 'string' ? extractProjectId(url) : null;
+  if (!id) return 'Open the Flow project picker and choose an existing project for this account.';
+  const entry = loadProjects().projects?.find((project) => typeof project?.url === 'string' && extractProjectId(project.url) === id);
+  const label = entry?.name ? `"${entry.name}" (${id})` : `"${id}"`;
+  return `Project ${label} was not found. Open the Flow project picker and choose an existing project for this account.`;
+}
+
 /**
  * List existing projects visible on the Flow homepage by scanning project cards.
  * Returns array of { name, url, fullText }.

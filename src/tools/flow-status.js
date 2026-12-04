@@ -7,6 +7,8 @@ import { readToolState } from '../browser/safe-actions.js';
 import { takeScreenshot } from '../utils/screenshots.js';
 import { extractObservedAccount, verifyAccountState, classifyAppState } from '../browser/app-state.js';
 import { getAccountCooldown } from '../domain/account-circuit-breaker.js';
+import { readVisibleSurface } from '../browser/visible-surface.js';
+import { missingProjectNextAction, recordVerifiedProject } from '../navigation/project-navigator.js';
 
 export async function handleFlowStatus(args = {}) {
   const expectedAccount = get('expectedAccount', null);
@@ -36,11 +38,20 @@ export async function handleFlowStatus(args = {}) {
       const html = await page.content().catch(() => '');
       const bodyText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
 
-      const classified = classifyAppState({ url: currentUrl, title, bodyText, html });
+      const surface = await readVisibleSurface(page);
+      const classified = classifyAppState({ url: currentUrl, title, bodyText, html, surface });
       status.appState = classified.app;
+      status.surface = surface?.kind || classified.reason;
+      status.blocker = surface?.kind === 'dialog' ? surface.name : null;
+      if (surface?.kind === 'dialog') status.projectState = 'unknown';
+      if (surface?.nextAction) status.nextAction = surface.nextAction;
+      if (classified.app === 'error_404') {
+        status.blocker = 'Page not found';
+        status.nextAction = missingProjectNextAction(currentUrl);
+      }
 
       // F10: 404 or auth interstitial is not flowAccessible
-      status.flowAccessible = isFlowUrl(currentUrl) && classified.app !== 'error_404' && classified.app !== 'auth_needed';
+      status.flowAccessible = isFlowUrl(currentUrl) && classified.app === 'ready';
       status.oauthRequired = classified.app === 'auth_needed' || currentUrl.includes('accounts.google.com');
 
       // F09: Positive account extraction via app-state helper with element fallback
@@ -53,10 +64,19 @@ export async function handleFlowStatus(args = {}) {
       }
       status.account = observed || null;
       status.accountVerified = verifyAccountState({ expected: expectedAccount, observed: status.account });
+      if (surface?.kind === 'project_picker' && status.accountVerified.state === 'verified') status.projects = surface.projects;
+      if (surface?.kind === 'project_picker' && status.accountVerified.state !== 'verified') {
+        status.nextAction = status.accountVerified.state === 'mismatch'
+          ? 'Switch to the configured Google account and check status again.'
+          : 'Verify the signed-in account on the project picker and check status again.';
+      }
 
       if (status.flowAccessible && !status.oauthRequired) {
         // Tool state inside project
         if (currentUrl.includes('/project/')) {
+          if (status.accountVerified.state === 'verified') {
+            recordVerifiedProject(currentUrl, status.account);
+          }
           status.toolState = await readToolState(page).catch(() => null);
         }
       }

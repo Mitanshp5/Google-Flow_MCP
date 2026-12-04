@@ -10,6 +10,7 @@ import {
   acquireLock,
 } from '../storage/runtime-store.js';
 import { validateStoryInput } from './schema.js';
+import { reconcileClaimReviews, withoutShotClaims } from './claims.js';
 import { buildStoryDag, computeSemanticInvalidations } from './dag.js';
 
 export const STORY_MANIFEST_VERSION = 1;
@@ -307,7 +308,7 @@ function computeNodeDigests(validStory) {
   const hashList = (prefix, list = []) => {
     for (const item of list) {
       const id = `${prefix}:${item.id}`;
-      digests[id] = computeCanonicalDigest(item);
+      digests[id] = computeCanonicalDigest(prefix === 'shot' ? withoutShotClaims(item) : item);
     }
   };
 
@@ -394,6 +395,7 @@ export function saveNewStory(storyInput, { root = getRuntimeRoot() } = {}) {
       bible: validStory.bible,
       scenes: validStory.scenes,
       shots: validStory.shots,
+      ...(validStory.claims !== undefined ? { claims: validStory.claims } : {}),
       timeline: validStory.timeline,
       nodeStates,
     };
@@ -756,8 +758,8 @@ function classifyModelChanges(current, updated) {
     if (!oldShot) {
       changes.push({ nodeId: `shot:${newShot.id}`, changeType: 'identity' });
     } else {
-      const oldJson = canonicalStringify(oldShot);
-      const newJson = canonicalStringify(newShot);
+      const oldJson = canonicalStringify(withoutShotClaims(oldShot));
+      const newJson = canonicalStringify(withoutShotClaims(newShot));
       if (oldJson !== newJson) {
         const stateBeforeDiff = safeStringify(oldShot.expected_state_before) !== safeStringify(newShot.expected_state_before);
         const stateAfterDiff = safeStringify(oldShot.expected_state_after) !== safeStringify(newShot.expected_state_after);
@@ -850,11 +852,13 @@ export function updateStoryRecord(storyId, expectedRevision, patch = {}, { root 
         : currentSnapshot.bible,
       scenes: patch.scenes ?? currentSnapshot.scenes,
       shots: patch.shots ?? currentSnapshot.shots,
+      claims: patch.claims !== undefined ? patch.claims : currentSnapshot.claims,
       accountKey: patch.accountKey ?? currentSnapshot.binding.accountKey,
       projectId: patch.projectId ?? currentSnapshot.binding.projectId,
     };
 
     const validUpdated = validateStoryInput(mergedInput);
+    const affectedClaimItems = reconcileClaimReviews(currentSnapshot, validUpdated);
     const nodeDigests = computeNodeDigests(validUpdated);
 
     // Compute semantic changes and ensure any node with changed content digest is classified for invalidation
@@ -879,6 +883,7 @@ export function updateStoryRecord(storyId, expectedRevision, patch = {}, { root 
           affectedScenes: [],
           affectedEntities: [],
         };
+    if (affectedClaimItems.length) invalidations.affectedClaimItems = affectedClaimItems;
 
     const nextRevision = manifest.currentRevision + 1;
     const now = new Date().toISOString();
@@ -931,6 +936,7 @@ export function updateStoryRecord(storyId, expectedRevision, patch = {}, { root 
       bible: validUpdated.bible,
       scenes: validUpdated.scenes,
       shots: validUpdated.shots,
+      ...(validUpdated.claims !== undefined ? { claims: validUpdated.claims } : {}),
       timeline: validUpdated.timeline,
       nodeStates,
     };

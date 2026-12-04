@@ -1,14 +1,14 @@
-# Google Flow Browser MCP
+# Google Flow MCP
 
 <p align="center">
-  <img src="docs/assets/hero-banner.png" alt="Google Flow Browser MCP — Stateful AI Image & Video Production Pipeline" width="100%" />
+  <img src="docs/assets/hero-banner.png" alt="Google Flow MCP — Stateful AI Image & Video Production Pipeline" width="100%" />
 </p>
 
 <p align="center">
   <a href="#how-it-works">Architecture</a> &bull;
   <a href="#visual-showcase">Visual Showcase</a> &bull;
   <a href="#google-flow-production-workflow">Production Workflow</a> &bull;
-  <a href="#available-tools">31 MCP Tools</a> &bull;
+  <a href="#available-tools">MCP Tools</a> &bull;
   <a href="#setup">Setup</a> &bull;
   <a href="#project-credit-budget">Safety &amp; Spend</a>
 </p>
@@ -72,7 +72,7 @@ Generated outputs and automated FFmpeg quality-review artifacts from real Flow w
    Playwright's `connectOverCDP` and drives the Google Flow web app — filling
    prompts, inspecting live credit quotes, observing network acknowledgements, and reading results.
 3. Your **AI agent** (Claude / OpenCode / any MCP client) talks to the MCP
-   server over stdio using **31 Zod-validated tools** (`flow_generate_image`,
+   server over stdio using the available tools (`flow_generate_image`,
    `flow_generate_video`, `flow_create_character`, `flow_script_*`, etc.).
 
 ### Core reliability & safety guarantees
@@ -288,9 +288,11 @@ Model settings must match both the advertised tool schema and the selected model
 | `flow_disconnect` | Close the browser connection |
 | `flow_list_browser_targets` | Probe local CDP ports for a listening Chrome (no browser needed) |
 | `flow_create_project` | Mint a brand-new project (never reuses/renames; pin via `project_url`) |
-| `flow_list_projects` | List known projects from the local registry (no browser needed) |
+| `flow_list_projects` | List locally registered projects, including the account and time of their most recently recorded verified open |
 | `flow_open` | Navigate the connected browser to a Flow URL without reconnecting |
-| `flow_status` | Report current connection/page status |
+| `flow_status` | Identify the current surface, foreground blocker, and next action. A verified project picker includes observed project links |
+| `flow_review_video` | Score visual quality and flag supplied factual errors. Specify the affected track, expected correction, and time interval. Re-review a corrected interval with `status: "verified_corrected"` |
+| `flow_take` | List candidate takes, approve a variant, or retrieve the verified file for a specific script revision, shot, and preparation job |
 | `flow_account_check` | Identify the signed-in Google account; enforce `expectedAccount` only if configured |
 | `flow_discover_ui` | Navigate to a Flow page and dump interactive elements (debugging) |
 | `flow_generate_image` | Generate image(s) from a prompt in the current project (free — 0 credits; prepare-only by default; `auto_confirm:true` submits immediately) |

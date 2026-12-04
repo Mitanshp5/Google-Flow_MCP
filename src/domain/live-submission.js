@@ -36,7 +36,7 @@ export const VIDEO_GENERATION_RPCS = Object.freeze([
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export function extractBatchTelemetry(body) {
+export function extractBatchTelemetry(body, { videoScope = null } = {}) {
   const result = {
     rpcIds: [],
     operationIds: [],
@@ -50,6 +50,18 @@ export function extractBatchTelemetry(body) {
   const opSet = new Set();
   const mediaSet = new Set();
   const urlSet = new Set();
+  let scopedFrameCount = 0;
+  let observedScopedProject = false;
+  let observedOtherProject = false;
+  const inVideoScope = (row) => {
+    if (!videoScope) return true;
+    if (row[1] === videoScope.projectId) {
+      observedScopedProject = true;
+      return true;
+    }
+    if (typeof row[1] === 'string' && row[1]) observedOtherProject = true;
+    return false;
+  };
 
   // Check raw error markers
   if (/\["er",/.test(body)) {
@@ -59,6 +71,7 @@ export function extractBatchTelemetry(body) {
   const walkNode = (node, depth = 0) => {
     if (depth > 10 || node == null) return;
     if (typeof node === 'string') {
+      if (videoScope) return;
       if (node.startsWith('https://flow-content.google/image/') || node.startsWith('https://flow-content.google/video/')) {
         urlSet.add(node);
         const match = node.match(/flow-content\.google\/(?:image|video)\/([^/?]+)/i);
@@ -70,24 +83,30 @@ export function extractBatchTelemetry(body) {
     }
     if (Array.isArray(node)) {
       if (node[0] === 'wrb.fr' && typeof node[1] === 'string') {
+        if (videoScope && node[1] !== videoScope.rpcId) return;
+        if (videoScope) scopedFrameCount++;
         rpcSet.add(node[1]);
         if (typeof node[2] === 'string') {
           try {
             const inner = JSON.parse(node[2]);
             // Shape 1: operation record [null, 50, [[opId, projectId, sceneId, status, ...]]]
-            if (Array.isArray(inner?.[2]?.[0]) && typeof inner[2][0][0] === 'string' && UUID_RE.test(inner[2][0][0])) {
-              opSet.add(inner[2][0][0]);
+            const operations = Array.isArray(inner?.[2]) ? inner[2] : [];
+            for (const row of videoScope ? operations : operations.slice(0, 1)) {
+              if (!Array.isArray(row) || typeof row[0] !== 'string' || !UUID_RE.test(row[0])) continue;
+              if (!inVideoScope(row)) continue;
+              opSet.add(row[0]);
             }
             // Shape 2: text-video submit [..., [[mediaId, projectId, workflowId, status]]]
-            if (Array.isArray(inner?.[3]?.[0]) && typeof inner[3][0][0] === 'string' && UUID_RE.test(inner[3][0][0])) {
-              mediaSet.add(inner[3][0][0]);
-              if (typeof inner[3][0][2] === 'string' && UUID_RE.test(inner[3][0][2])) {
-                opSet.add(inner[3][0][2]);
-              }
+            for (const row of Array.isArray(inner?.[3]) ? inner[3] : []) {
+              if (!Array.isArray(row) || typeof row[0] !== 'string' || !UUID_RE.test(row[0])) continue;
+              if (!inVideoScope(row)) continue;
+              mediaSet.add(row[0]);
+              if (typeof row[2] === 'string' && UUID_RE.test(row[2])) opSet.add(row[2]);
             }
-            walkNode(inner, depth + 1);
+            if (!videoScope) walkNode(inner, depth + 1);
           } catch { /* ignore */ }
         }
+        if (videoScope) return;
       } else if (node[0] === 'er') {
         result.hasErrorFrame = true;
       }
@@ -108,7 +127,7 @@ export function extractBatchTelemetry(body) {
   }
 
   // Fallback regex extraction for escaped UUIDs right inside operation slots if JSON structure varied
-  if (opSet.size === 0 && mediaSet.size === 0) {
+  if (!videoScope && opSet.size === 0 && mediaSet.size === 0) {
     const uuidMatches = body.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi);
     if (uuidMatches) {
       for (const u of uuidMatches.slice(0, 6)) {
@@ -121,6 +140,11 @@ export function extractBatchTelemetry(body) {
   result.operationIds = [...opSet];
   result.mediaIds = [...mediaSet];
   result.urls = [...urlSet];
+  if (videoScope && (scopedFrameCount > 1 || (observedOtherProject && !observedScopedProject))) {
+    result.operationIds = [];
+    result.mediaIds = [];
+    result.scopeError = scopedFrameCount > 1 ? 'ambiguous_rpc_frames' : 'project_mismatch';
+  }
   return result;
 }
 
@@ -182,7 +206,7 @@ export function observeImageSubmission(page, prompt, { expectedAccount = null } 
 // Passively observe video-generation RPCs (eb1hJf, YhhmEf, nprQif, MZZa6b).
 // Never invokes RPCs directly; correlates DOM click intent with server responses
 // and falls back to independent browser DOM tile observation.
-export function observeVideoSubmission(page, prompt, { expectedAccount = null } = {}) {
+export function observeVideoSubmission(page, prompt, { expectedAccount = null, expectedProjectId = null } = {}) {
   const timeout = get('generationTimeoutMs', 120000);
   const baseline = typeof page.evaluate === 'function' ? page.evaluate(() => {
     const out = [];
@@ -202,15 +226,15 @@ export function observeVideoSubmission(page, prompt, { expectedAccount = null } 
     if (url.origin !== 'https://flow.google.com'
       || url.pathname !== '/_/AiSandboxAngularFrontend/data/batchexecute') return false;
     const rpcIds = url.searchParams.get('rpcids')?.split(',') || [];
-    const hit = rpcIds.find(id => VIDEO_GENERATION_RPCS.includes(id));
-    if (!hit) return false;
     const request = response.request();
+    if (request.method() !== 'POST') return false;
     const payload = new URLSearchParams(request.postData() || '').get('f.req') || '';
-    if (request.method() === 'POST' && rpcContainsPrompt(payload, prompt)) {
-      matchedRpc = hit;
-      return true;
-    }
-    return false;
+    const hit = expectedProjectId
+      ? matchTrackedVideoRpc(rpcIds, payload, prompt)
+      : (rpcContainsPrompt(payload, prompt) ? rpcIds.find(id => VIDEO_GENERATION_RPCS.includes(id)) : null);
+    if (!hit) return false;
+    matchedRpc = hit;
+    return true;
   }, { timeout }).then(async response => {
     await response.finished();
     const body = await response.text();
@@ -228,9 +252,16 @@ export function observeVideoSubmission(page, prompt, { expectedAccount = null } 
         reason: `Flow returned safety hold signal (${signal.details}); account cooldown activated.`,
       };
     }
-    const telemetry = extractBatchTelemetry(body);
+    const videoScope = expectedProjectId ? { rpcId: matchedRpc, projectId: expectedProjectId } : null;
+    const telemetry = extractBatchTelemetry(body, { videoScope });
     if (!response.ok() || telemetry.hasErrorFrame || /\["er",|RESOURCE_EXHAUSTED|PERMISSION_DENIED|INVALID_ARGUMENT/.test(body)) {
       throw new Error(`Flow did not acknowledge the video-generation request (${matchedRpc || 'unknown rpc'})`);
+    }
+    if (telemetry.scopeError) {
+      throw new Error(`Could not match the video-generation acknowledgement to the tracked take (${telemetry.scopeError}).`);
+    }
+    if (videoScope && !telemetry.rpcIds.includes(matchedRpc)) {
+      throw new Error('The matching video-generation RPC had no acknowledgement frame.');
     }
     return {
       acknowledged: true,
@@ -254,6 +285,33 @@ export function observeVideoSubmission(page, prompt, { expectedAccount = null } 
 
   return (rendered ? Promise.any([rpc, rendered]) : rpc)
     .catch(error => ({ acknowledged: false, reason: error.errors?.map(e => e.message).join('; ') || error.message }));
+}
+
+function containsExactRpcPrompt(value, prompt, depth = 0) {
+  if (depth > 8) return false;
+  if (typeof value === 'string') {
+    if (value === prompt) return true;
+    try { return containsExactRpcPrompt(JSON.parse(value), prompt, depth + 1); } catch { return false; }
+  }
+  return value !== null && typeof value === 'object'
+    && Object.values(value).some(item => containsExactRpcPrompt(item, prompt, depth + 1));
+}
+
+function matchTrackedVideoRpc(rpcIds, payload, prompt) {
+  const videoRpcs = rpcIds.filter(id => VIDEO_GENERATION_RPCS.includes(id));
+  if (videoRpcs.length === 0) return null;
+  let calls = null;
+  try { calls = JSON.parse(payload)?.[0]; } catch { /* single RPC may send an unwrapped prompt */ }
+  const typedCalls = Array.isArray(calls) && calls.some(row => Array.isArray(row) && rpcIds.includes(row[0]));
+  if (typedCalls) {
+    const videoCalls = calls.filter(row => Array.isArray(row) && videoRpcs.includes(row[0]));
+    const matching = videoCalls.filter(row => containsExactRpcPrompt(row[1], prompt));
+    if (matching.length !== 1) return null;
+    const [rpcId] = matching[0];
+    // Two calls of the same method cannot be distinguished by the response RPC ID.
+    return videoCalls.filter(row => row[0] === rpcId).length === 1 ? rpcId : null;
+  }
+  return rpcIds.length === 1 && containsExactRpcPrompt(payload, prompt) ? videoRpcs[0] : null;
 }
 
 export function rpcContainsPrompt(payload, prompt) {

@@ -222,6 +222,74 @@ describe('Layer 2 Phase 1B: Passive Video RPC Telemetry & Live Cooldown Integrat
     }
   });
 
+  it('records only tracked video media IDs from the requested RPC and project', async () => {
+    const prompt = 'Compare the bars';
+    const projectId = 'take-project';
+    const scopedRpc = FLOW_RPC_CATALOG.GEN_VIDEO_T2V;
+    const otherVideoRpc = FLOW_RPC_CATALOG.GEN_VIDEO_I2V;
+    const unrelatedRpc = FLOW_RPC_CATALOG.PROJECT_MEDIA;
+    const firstVariant = '11111111-1111-4111-8111-111111111111';
+    const secondVariant = '22222222-2222-4222-8222-222222222222';
+    const otherProject = '33333333-3333-4333-8333-333333333333';
+    const otherVideo = '44444444-4444-4444-8444-444444444444';
+    const galleryMedia = '55555555-5555-4555-8555-555555555555';
+    const referenceMedia = '66666666-6666-4666-8666-666666666666';
+    const operation = '77777777-7777-4777-8777-777777777777';
+    const unrelatedOperation = '88888888-8888-4888-8888-888888888888';
+    const mediaFrame = (rpc, rows, extra = null) => ['wrb.fr', rpc, JSON.stringify([null, null, null, rows, extra])];
+    const body = JSON.stringify([
+      mediaFrame(otherVideoRpc, [[otherVideo, projectId, unrelatedOperation]]),
+      mediaFrame(scopedRpc, [
+        [firstVariant, projectId, operation],
+        [otherProject, 'another-project', unrelatedOperation],
+        [secondVariant, projectId, operation],
+      ], `https://flow-content.google/video/${referenceMedia}`),
+      mediaFrame(unrelatedRpc, [[galleryMedia, projectId, unrelatedOperation]]),
+    ]);
+    const response = (calls) => ({
+      url: () => `https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=${otherVideoRpc},${scopedRpc},${unrelatedRpc}`,
+      request: () => ({
+        method: () => 'POST',
+        postData: () => new URLSearchParams({ 'f.req': JSON.stringify([calls]) }).toString(),
+      }),
+      finished: async () => {},
+      ok: () => true,
+      text: async () => body,
+    });
+    const request = (rpc, text) => [rpc, JSON.stringify([text]), null, 'generic'];
+    const observed = await observeVideoSubmission({
+      waitForResponse: async (predicate) => {
+        expect(predicate(response([
+          request(scopedRpc, `${prompt} in the background`),
+          request(unrelatedRpc, prompt),
+        ]))).toBe(false);
+        expect(predicate(response([
+          request(scopedRpc, prompt),
+          request(scopedRpc, 'Another video'),
+        ]))).toBe(false);
+        const intended = response([
+          request(otherVideoRpc, 'Another video'),
+          request(scopedRpc, prompt),
+          request(unrelatedRpc, 'Load gallery'),
+        ]);
+        expect(predicate(intended)).toBe(true);
+        return intended;
+      },
+    }, prompt, { expectedProjectId: projectId });
+
+    expect(observed).toMatchObject({
+      acknowledged: true,
+      rpc: scopedRpc,
+      telemetry: {
+        rpcIds: [scopedRpc], mediaIds: [firstVariant, secondVariant], operationIds: [operation], urls: [],
+      },
+    });
+    expect(extractBatchTelemetry(
+      JSON.stringify([mediaFrame(scopedRpc, [[otherProject, 'another-project', unrelatedOperation]])]),
+      { videoScope: { rpcId: scopedRpc, projectId } },
+    )).toMatchObject({ mediaIds: [], operationIds: [], scopeError: 'project_mismatch' });
+  });
+
   it('observeVideoSubmission trips circuit breaker on PUBLIC_ERROR_UNUSUAL_ACTIVITY and persists cooldown', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'flow-vid-cb-'));
     vi.stubEnv('FLOW_HOME', tmpHome);

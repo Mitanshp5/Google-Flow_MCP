@@ -1,5 +1,16 @@
 [
   {
+    "purpose": "Create a minimal one-shot storyboard with an 8-second local chart card. Replace the illustrative binding for a real project.",
+    "tool": "flow_script_create",
+    "arguments": {
+      "binding": { "accountKey": "editor@example.com", "projectId": "approved-project" },
+      "brief": { "title": "Read a bar chart", "aspectRatio": "9:16", "fps": 24, "targetDurationSec": 8 },
+      "bible": { "locations": [{ "id": "chart-canvas" }] },
+      "scenes": [{ "id": "lesson", "locationId": "chart-canvas" }],
+      "shots": [{ "id": "chart", "sceneId": "lesson", "plannedSourceFrames": 192, "sourceKind": "local_graphic" }]
+    }
+  },
+  {
     "purpose": "Refresh observed model options before preparation; inspect provenance and selected-model capabilities",
     "tool": "flow_list_models",
     "arguments": { "refresh": true }
@@ -62,6 +73,17 @@
       "project_url": "https://flow.google.com/project/approved-project",
       "auto_confirm": false,
       "confirm_generate": false
+    }
+  },
+  {
+    "purpose": "List completed variants using the take keys returned by a tracked video preparation",
+    "tool": "flow_take",
+    "arguments": {
+      "action": "candidates",
+      "scriptId": "chart-story",
+      "revisionId": "rev_1_1234abcd",
+      "shotId": "cutaway",
+      "jobId": "1234abcd"
     }
   },
   {

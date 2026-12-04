@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import { FlowError, ErrorCodes } from './errors.js';
 import { VALID_ASPECT_RATIOS } from '../script/schema.js';
+import { SHOT_SOURCE_KINDS } from '../script/budget.js';
+import { CLAIM_REVIEW_STATES, CLAIM_USE_KINDS } from '../script/claims.js';
+import { REVIEW_DIMENSIONS, FACTUAL_CATEGORIES, CORRECTION_TRACKS } from '../media/video-reviewer.js';
 
 function fmtError(e) {
   try {
@@ -27,7 +30,86 @@ const nonEmpty = (label) => z.string().trim().min(1, `${label} must not be empty
 const exactId = (label, max) => z.string().min(1, `${label} is required`).max(max)
   .refine(v => v === v.trim() && v.trim().length > 0, { message: `${label} must be exact (no leading/trailing whitespace)` });
 
+const storyboardText = z.string().min(1).regex(/\S/, 'Must contain a non-whitespace character');
+const storyboardBrief = z.object({
+  title: storyboardText,
+  aspectRatio: z.enum(VALID_ASPECT_RATIOS),
+  fps: z.union([
+    z.number().positive(),
+    z.object({ num: z.number().int().positive(), den: z.number().int().positive() }).passthrough(),
+  ]).optional().describe('Defaults to 24 frames per second.'),
+  targetDurationSec: z.number().positive(),
+  videoModel: storyboardText.optional(),
+}).passthrough();
+const storyboardBinding = z.object({
+  accountKey: storyboardText.optional(),
+  projectId: storyboardText.optional(),
+}).passthrough();
+const storyboardEntity = z.object({ id: storyboardText }).passthrough();
+const storyboardBible = z.object({
+  locations: z.array(storyboardEntity).min(1),
+  characters: z.array(storyboardEntity).optional(),
+  props: z.array(storyboardEntity).optional(),
+}).passthrough();
+const storyboardScenes = z.array(z.object({
+  id: storyboardText,
+  locationId: storyboardText.describe('ID of a declared bible location.'),
+}).passthrough()).min(1);
+const storyboardClaims = z.array(z.object({
+  id: storyboardText,
+  statement: storyboardText,
+  source: z.object({
+    reference: storyboardText,
+    locator: storyboardText.describe('Dataset row or cells, interview timestamp, publication page or other precise locator.'),
+    version: storyboardText.optional().describe('Revision or fingerprint for a source that can change in place.'),
+  }),
+  reviewState: z.enum(CLAIM_REVIEW_STATES).optional(),
+}));
+const storyboardClaimUse = z.object({
+  id: storyboardText,
+  kind: z.enum(CLAIM_USE_KINDS),
+  text: storyboardText,
+  claimIds: z.array(storyboardText).min(1),
+  startFrame: z.number().int().nonnegative().optional().describe('Start frame relative to the trimmed shot. Defaults to its first frame.'),
+  endFrame: z.number().int().positive().optional().describe('Exclusive end frame relative to the trimmed shot. Defaults to its end.'),
+  reviewState: z.enum(CLAIM_REVIEW_STATES).optional(),
+});
+const storyboardShots = z.array(z.object({
+  id: storyboardText,
+  sceneId: storyboardText.describe('ID of a declared scene.'),
+  plannedSourceFrames: z.number().int().positive().optional().describe('Preferred source timing at the story frame rate.'),
+  sourceDurationSec: z.number().positive().optional().describe('Legacy source timing in seconds.'),
+  trim: z.object({ inFrame: z.number().int().nonnegative(), outFrame: z.number().int().positive() }).passthrough().optional(),
+  transitionHandles: z.object({
+    headFrames: z.number().int().nonnegative().optional(),
+    tailFrames: z.number().int().nonnegative().optional(),
+  }).passthrough().optional(),
+  sourceKind: z.enum(SHOT_SOURCE_KINDS).optional().describe('Defaults to generated_video. The other source kinds incur zero video generation credits.'),
+  model: storyboardText.optional(),
+  quantity: z.union([z.number().int().positive(), z.string().regex(/^[1-9]\d*$/)]).optional().describe('Number of generated takes to budget. Defaults to one.'),
+  estimatedCredits: z.union([z.number().nonnegative(), z.string()]).optional().describe('Creator estimate per generated take. Live confirmation still requires a verified quote.'),
+  claimUses: z.array(storyboardClaimUse).optional().describe('Editorial uses of registered claims on the trimmed shot.'),
+}).passthrough().refine((shot) => shot.plannedSourceFrames !== undefined || shot.sourceDurationSec !== undefined, {
+  message: 'Provide plannedSourceFrames or sourceDurationSec',
+  path: ['plannedSourceFrames'],
+}).meta({
+  anyOf: [{ required: ['plannedSourceFrames'] }, { required: ['sourceDurationSec'] }],
+})).min(1);
+
 export const schemas = {
+  flow_review_video: z.object({
+    shotId: z.string().min(1).optional(),
+    dimensions: z.object(Object.fromEntries(REVIEW_DIMENSIONS.map(key => [key, z.number().min(0).max(10)]))),
+    findings: z.array(z.object({
+      description: z.string().trim().min(1), severity: z.enum(['LOW','MEDIUM','HIGH','CRITICAL']),
+      category: z.enum(FACTUAL_CATEGORIES).optional(), track: z.enum(CORRECTION_TRACKS).optional(),
+      observed: z.string().optional(), expected: z.string().optional(),
+      startSec: z.number().nonnegative().optional(), endSec: z.number().positive().optional(),
+      status: z.enum(['open','verified_corrected']).optional(),
+    }).refine(f => (f.startSec === undefined && f.endSec === undefined) || f.endSec > f.startSec,
+      'Supply both startSec and endSec for a positive review interval')).optional(),
+    notes: z.string().optional(),
+  }),
   flow_connect: z.object({
     headless: z.boolean().optional().default(false),
     open_flow: z.boolean().optional().default(true),
@@ -105,8 +187,15 @@ export const schemas = {
     confirm_generate: z.boolean().optional().default(false).describe('LIVE PAID CLICK via the shared server-side commit authority. When true: verifies full UI settings & attachments, quotes credits, checks story/project budget, and submits. Default false = prepare-only.'),
     max_credits: z.number().finite().min(0).max(1000).optional(),
     scriptId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/).optional(),
+    revisionId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/).optional(),
+    shotId: z.string().min(1).regex(/\S/).optional(),
     project_url: z.string().trim().max(2000).optional().describe('Direct Flow /project/ URL — wins over name/campaign matching.'),
-  }).passthrough(),
+  }).passthrough().superRefine((value, ctx) => {
+    if (value.revisionId === undefined && value.shotId === undefined) return;
+    for (const field of ['scriptId', 'revisionId', 'shotId']) {
+      if (value[field] === undefined) ctx.addIssue({ code: 'custom', path: [field], message: `${field} is required for tracked takes` });
+    }
+  }),
 
   flow_create_character: z.object({
     name: nonEmpty('name'),
@@ -149,6 +238,19 @@ export const schemas = {
     assetId: z.string().min(1).max(200).optional(),
     project_url: z.string().regex(/^https:\/\/flow\.google\.com\/project\/[A-Za-z0-9_-]+\/?$/, 'Expected an exact Flow project root URL').optional(),
   }).passthrough(),
+
+  flow_take: z.object({
+    action: z.enum(['candidates', 'approve', 'get']),
+    scriptId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
+    revisionId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
+    shotId: z.string().min(1).regex(/\S/),
+    jobId: z.string().regex(/^[a-f0-9]{8}$/),
+    assetId: exactId('assetId', 200).optional(),
+  }).strict().superRefine((value, ctx) => {
+    if ((value.action === 'approve') !== (value.assetId !== undefined)) {
+      ctx.addIssue({ code: 'custom', path: ['assetId'], message: 'assetId is required only for approve' });
+    }
+  }),
 
   flow_screenshot: z.object({
     name: z.string().trim().min(1).max(80).optional().default('manual'),
@@ -258,22 +360,43 @@ export const schemas = {
 
   flow_script_create: z.object({
     scriptId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/, 'scriptId must be a valid identifier').optional(),
-    brief: z.record(z.string(), z.any()),
-    binding: z.record(z.string(), z.any()).optional(),
+    brief: storyboardBrief,
+    binding: storyboardBinding.optional(),
     policy: z.record(z.string(), z.any()).optional(),
     allocatedBudget: z.number().int().min(0).max(100000).optional(),
     governance: z.record(z.string(), z.any()).optional(),
-    bible: z.record(z.string(), z.any()),
-    scenes: z.array(z.record(z.string(), z.any())).optional(),
-    shots: z.array(z.record(z.string(), z.any())).optional(),
-    accountKey: z.string().optional(),
-    projectId: z.string().optional(),
-  }).passthrough(),
+    bible: storyboardBible,
+    scenes: storyboardScenes,
+    shots: storyboardShots,
+    claims: storyboardClaims.optional(),
+    accountKey: storyboardText.optional(),
+    projectId: storyboardText.optional(),
+  }).passthrough().superRefine((input, ctx) => {
+    for (const field of ['accountKey', 'projectId']) {
+      if (!(input.binding?.[field] ?? input[field])) {
+        ctx.addIssue({ code: 'custom', message: `Provide ${field} here or under binding.`, path: [field] });
+      }
+    }
+  }).meta({
+    allOf: ['accountKey', 'projectId'].map((field) => ({
+      anyOf: [
+        { required: [field] },
+        { required: ['binding'], properties: { binding: { required: [field] } } },
+      ],
+    })),
+  }),
 
   flow_script_update: z.object({
     scriptId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/, 'scriptId must be a valid identifier'),
     expectedRevision: z.number().int().min(1, 'expectedRevision must be a positive integer'),
-    patch: z.record(z.string(), z.any()).optional(),
+    patch: z.object({
+      brief: storyboardBrief.partial().optional(),
+      bible: storyboardBible.partial().optional(),
+      scenes: storyboardScenes.optional(),
+      shots: storyboardShots.optional(),
+      claims: storyboardClaims.optional().describe('Complete replacement claim register. Preserve IDs used by shots.'),
+      allocatedBudget: z.number().int().nonnegative().optional(),
+    }).passthrough().optional(),
     allocatedBudget: z.number().int().min(0).max(100000).optional(),
     accountKey: z.string().optional(),
     projectId: z.string().optional(),

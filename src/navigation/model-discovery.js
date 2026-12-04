@@ -202,17 +202,33 @@ export async function discoverModels(page, opts = {}) {
 async function enumeratePanelRows(page, panel) {
   const handle = await panel.elementHandle().catch(() => null);
   if (!handle) return { ratios: [], durations: [] };
-  const texts = await page.evaluate((root) => {
+  const scanned = await page.evaluate((root) => {
     const els = Array.from(root.querySelectorAll('[role="option"], [role="menuitem"], [role="tab"], li, button'));
-    return els
+    const texts = els
       .map((e) => ((e.innerText || e.textContent) || '').trim().replace(/\s+/g, ' '))
       .filter((t) => t.length > 0 && t.length < 60);
-  }, handle).catch(() => []);
+    const slider = root.querySelector('input[type="range"], [role="slider"]');
+    const numAttr = (val) => (val !== null && val !== undefined && val !== '' && Number.isFinite(Number(val)) ? Number(val) : null);
+    const sliderInfo = slider ? {
+      min: numAttr(slider.getAttribute('aria-valuemin') ?? slider.min),
+      max: numAttr(slider.getAttribute('aria-valuemax') ?? slider.max),
+      step: numAttr(slider.getAttribute('aria-step') ?? slider.step) || 1,
+      hasLengthLabel: /\blength\b/i.test(root.innerText || root.textContent || '')
+        || /\b(sec|seconds|length|duration)\b/i.test(`${slider.getAttribute('aria-label') || ''} ${slider.getAttribute('aria-valuetext') || ''}`),
+    } : null;
+    return { texts, sliderInfo };
+  }, handle).catch(() => ({ texts: [], sliderInfo: null }));
   const ratios = [];
   const durations = [];
-  for (const t of [...new Set(texts)]) {
+  for (const t of [...new Set(scanned.texts || [])]) {
     if (/^\d+\s*:\s*\d+$/.test(t)) ratios.push(t);
     else if (/^\d+\s*s$/i.test(t)) durations.push(t);
+  }
+  const sl = scanned.sliderInfo;
+  if (durations.length === 0 && sl?.hasLengthLabel && sl.min != null && sl.max != null && sl.min >= 1 && sl.max <= 30 && sl.max >= sl.min && sl.step > 0) {
+    for (let v = sl.min; v <= sl.max; v += sl.step) {
+      durations.push(`${v}s`);
+    }
   }
   return { ratios, durations };
 }
@@ -279,7 +295,7 @@ async function enumerateModelDropdown(page, panel) {
 // from row presence, so discovery never writes ingredientsRequireDuration.
 const CAPABILITY_MARKERS = [
   { key: 'ingredients', patterns: [/ingredient/i] },
-  { key: 'frames', patterns: [/video frame/i, /start frame/i, /end frame/i, /first frame/i, /last frame/i] },
+  { key: 'frames', patterns: [/video frame/i, /start frame/i, /end frame/i, /first frame/i, /last frame/i, /\bframes?\b/i] },
   { key: 'extend', patterns: [/\bextend\b/i] },
 ];
 

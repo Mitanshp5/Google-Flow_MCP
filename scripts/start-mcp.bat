@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableDelayedExpansion
 
-:: Start the Google Flow Browser MCP server
+:: Start the Google Flow MCP server
 :: Requires Chrome to already be running with CDP (start-browser.bat)
 
 set "SCRIPT_DIR=%~dp0"
@@ -47,7 +47,7 @@ if !errorlevel! NEQ 0 (
     call :log "WARN" "Run scripts\start-browser.bat first, or the MCP server will launch Chrome automatically."
 )
 
-call :log "INFO" "Starting Google Flow Browser MCP server..."
+call :log "INFO" "Starting Google Flow MCP server..."
 node "%SERVER_ENTRY%"
 exit /b %errorlevel%
 
